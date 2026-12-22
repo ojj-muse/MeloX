@@ -742,9 +742,25 @@ final class PlayerStore {
         if shouldPlay {
             playbackIssue = nil
             engine.play()
+            if let currentSong, currentSong.id > 0,
+               !currentSong.isPodcastProgram {
+                PlayEventLogger.shared.recordResume(
+                    song: currentSong,
+                    sourceID: historySourceID,
+                    position: estimatedProgress()
+                )
+            }
         } else {
             engine.pause()
             persistSnapshot()
+            if let currentSong, currentSong.id > 0,
+               !currentSong.isPodcastProgram {
+                PlayEventLogger.shared.recordPause(
+                    song: currentSong,
+                    sourceID: historySourceID,
+                    position: estimatedProgress()
+                )
+            }
         }
         updateNowPlayingState()
         onListenTogetherTransport?(shouldPlay ? .play : .pause, currentSong?.id)
@@ -821,7 +837,7 @@ final class PlayerStore {
             await appendAutoplayRecommendationsIfNeeded()
         }
         if recordingCurrentPlayback {
-            recordCurrentPlayback()
+            recordCurrentPlayback(endType: "skip_next")
         }
         guard playbackQueue.canMove(
             by: 1,
@@ -848,7 +864,7 @@ final class PlayerStore {
             seek(to: 0)
             return
         }
-        recordCurrentPlayback()
+        recordCurrentPlayback(endType: "skip_prev")
         guard playbackQueue.move(by: -1, wraps: repeatMode == .all) else { return }
         hasRecordedCurrentStart = false
         await loadCurrentSong(autoplay: true, reportsToRoom: true)
@@ -978,6 +994,15 @@ final class PlayerStore {
 
     func seek(to seconds: TimeInterval, reportsToRoom: Bool = true) {
         let clamped = clampedPlaybackPosition(seconds)
+        if let currentSong, currentSong.id > 0,
+           !currentSong.isPodcastProgram {
+            PlayEventLogger.shared.recordSeek(
+                song: currentSong,
+                sourceID: historySourceID,
+                from: estimatedProgress(),
+                to: clamped
+            )
+        }
         cancelAutoMixPreparation()
         progress = clamped
         reanchorPlaybackTimeline(to: clamped, rate: 0)
@@ -2058,12 +2083,21 @@ final class PlayerStore {
         )
     }
 
-    private func recordCurrentPlayback(completed: Bool = false) {
+    private func recordCurrentPlayback(
+        completed: Bool = false,
+        endType: String = "stop"
+    ) {
         guard hasRecordedCurrentStart,
               let currentSong, currentSong.id > 0,
               !currentSong.isPodcastProgram else {
             return
         }
+        PlayEventLogger.shared.recordEnd(
+            type: completed ? "complete" : endType,
+            song: currentSong,
+            sourceID: historySourceID,
+            position: estimatedProgress()
+        )
         historyRecorder.recordPlaybackDuration(
             song: currentSong,
             sourceID: historySourceID,
@@ -2077,6 +2111,11 @@ final class PlayerStore {
         hasRecordedCurrentStart = true
         if isShuffled { shuffle.remember(currentSong.cloudShuffleID) }
         guard currentSong.id > 0, !currentSong.isPodcastProgram else { return }
+        PlayEventLogger.shared.recordStart(
+            song: currentSong,
+            sourceID: historySourceID,
+            position: estimatedProgress()
+        )
         historyRecorder.recordRecentPlayback(
             song: currentSong,
             sourceID: historySourceID

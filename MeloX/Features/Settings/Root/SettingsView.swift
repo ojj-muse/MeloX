@@ -153,6 +153,8 @@ struct SettingsView: View {
             FloatingLyricsSettingsView()
         case .developer:
             DeveloperSettingsView()
+        case .museSync:
+            SyncSettingsView()
         case .about:
             AboutView()
         }

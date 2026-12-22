@@ -15,6 +15,7 @@ enum SettingsRoute: Hashable {
     case skylineLyrics
     case floatingLyrics
     case developer
+    case museSync
     case about
 }
 
@@ -165,6 +166,13 @@ enum SettingsCatalog {
                     subtitle: L10n.string("ui.settings.catalog.about.subtitle"),
                     systemImage: "info.circle",
                     keywords: L10n.keywords("ui.settings.catalog.about.keywords")
+                ),
+                SettingsCatalogItem(
+                    route: .museSync,
+                    title: "Muse 同步",
+                    subtitle: "播放埋点、听歌快照与专用歌单任务",
+                    systemImage: "arrow.triangle.2.circlepath",
+                    keywords: ["muse", "sync", "同步", "埋点"]
                 ),
                 SettingsCatalogItem(
                     route: .developer,

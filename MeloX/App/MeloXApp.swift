@@ -19,6 +19,7 @@ struct MeloXApp: App {
         LyricsNotificationController
     @State private var screenAwakeCoordinator: ScreenAwakeCoordinator
     @State private var releaseNotes: AppReleaseNotesStore
+    @State private var syncCoordinator: SyncCoordinator
     @State private var isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     init() {
@@ -84,6 +85,7 @@ struct MeloXApp: App {
         )
         _screenAwakeCoordinator = State(initialValue: ScreenAwakeCoordinator())
         _releaseNotes = State(initialValue: releaseNotes)
+        _syncCoordinator = State(initialValue: SyncCoordinator(api: api))
     }
 
     var body: some Scene {
@@ -101,6 +103,8 @@ struct MeloXApp: App {
                 .environment(lyricsNotifications)
                 .environment(screenAwakeCoordinator)
                 .environment(releaseNotes)
+                .environment(SyncSettings.shared)
+                .environment(syncCoordinator)
                 .environment(\.effectiveLyricsRefreshRate, effectiveLyricsRefreshRate)
                 .environment(\.locale, settings.appLanguage.locale)
                 .tint(.red)
@@ -120,10 +124,14 @@ struct MeloXApp: App {
                         .refreshAuthorizationStatus()
                 }
                 .onChange(of: scenePhase) {
-                    guard scenePhase == .active else { return }
-                    Task {
-                        await lyricsNotifications
-                            .refreshAuthorizationStatus()
+                    if scenePhase == .active {
+                        syncCoordinator.appBecameActive()
+                        Task {
+                            await lyricsNotifications
+                                .refreshAuthorizationStatus()
+                        }
+                    } else if scenePhase == .background {
+                        syncCoordinator.appEnteredBackground()
                     }
                 }
         }

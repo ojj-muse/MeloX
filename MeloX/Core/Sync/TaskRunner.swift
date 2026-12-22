@@ -1,0 +1,186 @@
+import Foundation
+import Observation
+
+/// Pulls whitelisted tasks from the sync receiver when the app becomes
+/// active and executes them with MeloX's existing API layer.
+///
+/// Hard whitelist (re-validated app-side, never trust the server):
+/// - playlist_add / playlist_remove: only against the locally
+///   configured dedicated playlist ID; anything else is rejected.
+/// - snapshot_request: only known snapshot kinds.
+/// Everything else (like/favorite, other playlists, playback control,
+/// arbitrary API) is rejected with a receipt and never executed.
+@MainActor
+final class TaskRunner {
+    private struct SyncTask: Decodable {
+        let id: String
+        let type: String
+        let playlistID: Int?
+        let songIDs: [Int]?
+        let kinds: [String]?
+
+        enum CodingKeys: String, CodingKey {
+            case id, type, kinds
+            case playlistID = "playlist_id"
+            case songIDs = "song_ids"
+        }
+    }
+
+    private struct TaskList: Decodable {
+        let tasks: [SyncTask]
+    }
+
+    private let api: NeteaseAPI
+    private let snapshotSyncer: SnapshotSyncer
+    private var isRunning = false
+    private var lastRunAt: Date?
+
+    init(api: NeteaseAPI, snapshotSyncer: SnapshotSyncer) {
+        self.api = api
+        self.snapshotSyncer = snapshotSyncer
+    }
+
+    func runIfNeeded(force: Bool = false) async {
+        guard SyncSettings.shared.isActive, !isRunning else { return }
+        if !force, let lastRunAt,
+           Date().timeIntervalSince(lastRunAt) < 300 {
+            return
+        }
+        isRunning = true
+        defer {
+            isRunning = false
+            lastRunAt = Date()
+        }
+
+        let tasks: [SyncTask]
+        do {
+            let data = try await SyncClient.get(path: "v1/tasks")
+            tasks = try JSONDecoder().decode(TaskList.self, from: data).tasks
+        } catch {
+            return
+        }
+
+        for task in tasks {
+            await execute(task)
+        }
+        if !tasks.isEmpty {
+            SyncSettings.shared.lastStatus =
+                "已处理任务 \(tasks.count) 条 · \(Self.timeText())"
+        }
+    }
+
+    private func execute(_ task: SyncTask) async {
+        switch task.type {
+        case "playlist_add", "playlist_remove":
+            await executePlaylistTask(task)
+        case "snapshot_request":
+            let kinds = (task.kinds ?? []).filter {
+                SnapshotSyncer.allKinds.contains($0)
+            }
+            guard !kinds.isEmpty else {
+                await report(task, status: "rejected", detail: "no valid kinds")
+                return
+            }
+            await snapshotSyncer.sync(kinds: kinds)
+            await report(task, status: "done", detail: kinds.joined(separator: ","))
+        default:
+            await report(
+                task,
+                status: "rejected",
+                detail: "task type not whitelisted"
+            )
+        }
+    }
+
+    private func executePlaylistTask(_ task: SyncTask) async {
+        let configured = SyncSettings.shared.dedicatedPlaylistID
+        guard configured > 0, task.playlistID == configured else {
+            await report(
+                task,
+                status: "rejected",
+                detail: "playlist_id does not match local configuration"
+            )
+            return
+        }
+        let songIDs = task.songIDs ?? []
+        guard !songIDs.isEmpty, songIDs.count <= 50,
+              songIDs.allSatisfy({ $0 > 0 })
+        else {
+            await report(task, status: "rejected", detail: "bad song_ids")
+            return
+        }
+
+        var done: [Int] = []
+        var failed: [Int] = []
+        for songID in songIDs {
+            do {
+                if task.type == "playlist_add" {
+                    try await api.addSong(id: songID, toPlaylistID: configured)
+                } else {
+                    try await api.removeSong(
+                        id: songID,
+                        fromPlaylistID: configured
+                    )
+                }
+                done.append(songID)
+            } catch {
+                failed.append(songID)
+            }
+        }
+        await report(
+            task,
+            status: failed.isEmpty ? "done" : "failed",
+            detail: "done=\(done.count) failed=\(failed.count)"
+        )
+    }
+
+    private func report(_ task: SyncTask, status: String, detail: String) async {
+        try? await SyncClient.post(
+            path: "v1/tasks/\(task.id)/result",
+            json: ["status": status, "detail": detail]
+        )
+    }
+
+    private static func timeText() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter.string(from: Date())
+    }
+}
+
+/// Coordinates the sync channel lifecycle from the app scene phase.
+@MainActor
+@Observable
+final class SyncCoordinator {
+    private let snapshotSyncer: SnapshotSyncer
+    private let taskRunner: TaskRunner
+
+    init(api: NeteaseAPI) {
+        let syncer = SnapshotSyncer(api: api)
+        snapshotSyncer = syncer
+        taskRunner = TaskRunner(api: api, snapshotSyncer: syncer)
+    }
+
+    func appBecameActive() {
+        guard SyncSettings.shared.isActive else { return }
+        Task {
+            await PlayEventLogger.shared.flush()
+            await taskRunner.runIfNeeded()
+            await snapshotSyncer.syncIfStale()
+        }
+    }
+
+    func appEnteredBackground() {
+        Task {
+            await PlayEventLogger.shared.flush()
+        }
+    }
+
+    func manualSync() {
+        Task {
+            await PlayEventLogger.shared.flush()
+            await taskRunner.runIfNeeded(force: true)
+            await snapshotSyncer.sync(kinds: SnapshotSyncer.allKinds)
+        }
+    }
+}
