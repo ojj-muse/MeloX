@@ -6,7 +6,11 @@ import Foundation
 /// 节流（反重力审查 P0）：禁止打开即全量并发拉取。
 /// - 分类型 TTL：日推 20h、排行 6d、最近播放 6h、专用歌单明细 1h；
 /// - 红心/歌单清单先用歌单指纹（id:trackCount）变更探测，未变不拉红心；
-/// - 串行错峰 0.5s，单次启动 API 预算上限 4 次。
+/// - 串行错峰 0.5s，单次启动 API 预算上限 4 次；
+/// - 从未成功过的 kind 优先级最高，并按最近尝试时间轮转防饿死；
+/// - payload 顶层键必须在接收端 schema 白名单内（songs/items 等），
+///   否则接收端 400 拒收（2026-12-23 liked/ranking/playlists/
+///   playlist_detail 因此从未到达，daily/recent 因用 songs 而正常）。
 @MainActor
 final class SnapshotSyncer {
     nonisolated static let allKinds = [
@@ -46,10 +50,28 @@ final class SnapshotSyncer {
                 ratios[kind] = 1e9
             }
         }
-        // ratio >= 1 即已过 TTL；逾期比降序防饿死。
+        // ratio >= 1 即已过 TTL。排序防饿死：从未成功过的 kind 最优先，
+        // 其间按最近尝试时间升序轮转（失败的 kind 不会长期占满预算
+        // 挤掉排在后面的 kind）；已成功过的按逾期比降序。
+        var attempts: [String: Double] = [:]
+        var neverSynced: [String: Bool] = [:]
+        for kind in Self.allKinds {
+            attempts[kind] = defaults.double(
+                forKey: "melox.sync.snapshotAttempt.\(kind)"
+            )
+            neverSynced[kind] = lastSync(kind) == nil
+        }
         let due = Self.allKinds
             .filter { (ratios[$0] ?? 0) >= 1 }
-            .sorted { (ratios[$0] ?? 0) > (ratios[$1] ?? 0) }
+            .sorted { lhs, rhs in
+                let lhsNever = neverSynced[lhs] ?? false
+                let rhsNever = neverSynced[rhs] ?? false
+                if lhsNever != rhsNever { return lhsNever }
+                if lhsNever {
+                    return (attempts[lhs] ?? 0) < (attempts[rhs] ?? 0)
+                }
+                return (ratios[lhs] ?? 0) > (ratios[rhs] ?? 0)
+            }
         guard !due.isEmpty else { return }
         await sync(kinds: due, budget: 4)
     }
@@ -70,6 +92,10 @@ final class SnapshotSyncer {
 
         for kind in ordered where Self.allKinds.contains(kind) {
             guard remaining > 0 else { break }
+            defaults.set(
+                Date().timeIntervalSince1970,
+                forKey: "melox.sync.snapshotAttempt.\(kind)"
+            )
             do {
                 let (payload, apiCalls, resolvedUserID) = try await fetch(
                     kind: kind,
@@ -93,7 +119,7 @@ final class SnapshotSyncer {
                 markSynced(kind)
                 succeeded.append(kind)
             } catch {
-                failed.append(kind)
+                failed.append("\(kind):\(Self.errorText(error))")
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
@@ -137,7 +163,7 @@ final class SnapshotSyncer {
             let uid = try await resolveUserID(cached: userID)
             userID = uid
             let ids = try await api.likedSongIDs(userID: uid)
-            return (["song_ids": ids], 1, userID)
+            return (["items": ids], 1, userID)
         case "ranking_week":
             let uid = try await resolveUserID(cached: userID)
             userID = uid
@@ -149,7 +175,7 @@ final class SnapshotSyncer {
             for record in records {
                 recordPayloads.append(Self.recordPayload(record))
             }
-            return (["records": recordPayloads], 1, userID)
+            return (["items": recordPayloads], 1, userID)
         case "ranking_all":
             let uid = try await resolveUserID(cached: userID)
             userID = uid
@@ -161,7 +187,7 @@ final class SnapshotSyncer {
             for record in records {
                 recordPayloads.append(Self.recordPayload(record))
             }
-            return (["records": recordPayloads], 1, userID)
+            return (["items": recordPayloads], 1, userID)
         case "playlists":
             let uid = try await resolveUserID(cached: userID)
             userID = uid
@@ -188,7 +214,7 @@ final class SnapshotSyncer {
                     "subscribed": playlist.subscribed,
                 ])
             }
-            return (["playlists": playlistPayloads], 1, userID)
+            return (["items": playlistPayloads], 1, userID)
         case "playlist_detail":
             let dedicated = SyncSettings.shared.dedicatedPlaylistID
             guard dedicated > 0 else { return (nil, 0, userID) }
@@ -205,7 +231,7 @@ final class SnapshotSyncer {
                 "name": playlist.name,
                 "track_count": playlist.trackCount,
                 "songs": playlist.tracks.map(Self.songPayload),
-                "track_ids": trackIDs,
+                "items": trackIDs,
             ], 1, userID)
         default:
             return (nil, 0, userID)
@@ -242,6 +268,20 @@ final class SnapshotSyncer {
             payload["score"] = score
         }
         return payload
+    }
+
+    /// 设置页状态行可见的失败原因（不含任何凭据/响应体）。
+    private nonisolated static func errorText(_ error: Error) -> String {
+        if let syncError = error as? SyncClient.SyncError {
+            switch syncError {
+            case .badStatus(let code):
+                return code > 0 ? "HTTP \(code)" : "网络错误"
+            case .inactive:
+                return "未激活或账号不一致"
+            }
+        }
+        let text = (error as NSError).localizedDescription
+        return String(text.prefix(40))
     }
 
     private nonisolated static func timeText() -> String {

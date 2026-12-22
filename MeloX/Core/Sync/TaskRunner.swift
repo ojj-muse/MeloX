@@ -322,7 +322,12 @@ final class SyncCoordinator {
         Task {
             await PlayEventLogger.shared.flush()
             await taskRunner.runIfNeeded(force: true)
-            await snapshotSyncer.sync(kinds: SnapshotSyncer.allKinds)
+            // 手动同步强制全量：绕过 TTL，预算给足全部 kind
+            // （仍在 SnapshotSyncer 内串行错峰 0.5s 防风控）。
+            await snapshotSyncer.sync(
+                kinds: SnapshotSyncer.allKinds,
+                budget: SnapshotSyncer.allKinds.count + 1
+            )
         }
     }
 }
