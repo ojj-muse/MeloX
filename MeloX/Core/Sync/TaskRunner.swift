@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 /// Pulls whitelisted tasks from the sync receiver when the app becomes
 /// active and executes them with MeloX's existing API layer.
@@ -54,7 +57,7 @@ final class TaskRunner {
 
         let tasks: [SyncTask]
         do {
-            let data = try await SyncClient.get(path: "v1/tasks")
+            let data = try await SyncClient.get(path: "v1/app/tasks")
             tasks = try JSONDecoder().decode(TaskList.self, from: data).tasks
         } catch {
             return
@@ -103,7 +106,7 @@ final class TaskRunner {
             return
         }
         let songIDs = task.songIDs ?? []
-        guard !songIDs.isEmpty, songIDs.count <= 50,
+        guard !songIDs.isEmpty, songIDs.count <= 20,
               songIDs.allSatisfy({ $0 > 0 })
         else {
             await report(task, status: "rejected", detail: "bad song_ids")
@@ -124,7 +127,16 @@ final class TaskRunner {
                 }
                 done.append(songID)
             } catch {
-                failed.append(songID)
+                // 幂等：已存在（add）/ 不存在（remove）视作成功。
+                if await isInDesiredState(
+                    songID: songID,
+                    playlistID: configured,
+                    wantPresent: task.type == "playlist_add"
+                ) {
+                    done.append(songID)
+                } else {
+                    failed.append(songID)
+                }
             }
         }
         await report(
@@ -134,9 +146,22 @@ final class TaskRunner {
         )
     }
 
+    private func isInDesiredState(
+        songID: Int,
+        playlistID: Int,
+        wantPresent: Bool
+    ) async -> Bool {
+        guard let playlist = try? await api.playlist(
+            id: playlistID,
+            trackLimit: 0
+        ) else { return false }
+        let present = playlist.trackIDs.contains { $0.id == songID }
+        return present == wantPresent
+    }
+
     private func report(_ task: SyncTask, status: String, detail: String) async {
         try? await SyncClient.post(
-            path: "v1/tasks/\(task.id)/result",
+            path: "v1/app/tasks/\(task.id)/result",
             json: ["status": status, "detail": detail]
         )
     }
@@ -161,9 +186,19 @@ final class SyncCoordinator {
         taskRunner = TaskRunner(api: api, snapshotSyncer: syncer)
     }
 
+    private var lastActiveAt: Date?
+
     func appBecameActive() {
         guard SyncSettings.shared.isActive else { return }
+        // 前台切回冷却 10 分钟；冷启动延迟 2.5 秒再同步。
+        if let lastActiveAt,
+           Date().timeIntervalSince(lastActiveAt) < 600 {
+            return
+        }
+        lastActiveAt = Date()
         Task {
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            // 优先级：埋点上报 → 任务执行/回执 → 增量快照
             await PlayEventLogger.shared.flush()
             await taskRunner.runIfNeeded()
             await snapshotSyncer.syncIfStale()
@@ -171,9 +206,21 @@ final class SyncCoordinator {
     }
 
     func appEnteredBackground() {
+        #if os(iOS)
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask {
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
+        Task {
+            await PlayEventLogger.shared.flush()
+            await taskRunner.runIfNeeded()
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
+        #else
         Task {
             await PlayEventLogger.shared.flush()
         }
+        #endif
     }
 
     func manualSync() {

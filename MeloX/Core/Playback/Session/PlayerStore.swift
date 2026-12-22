@@ -1548,6 +1548,17 @@ final class PlayerStore {
             hasRecordedCurrentStart = false
             seek(to: 0)
             engine.play()
+            // 单曲循环强制切片：新 play_session_id
+            if let currentSong {
+                PlayEventLogger.shared.recordStart(
+                    song: currentSong,
+                    sourceID: historySourceID,
+                    position: 0,
+                    volume: volume,
+                    isOffline: isUsingDownloadedSource
+                )
+                hasRecordedCurrentStart = true
+            }
             return
         }
         await moveToNext(recordingCurrentPlayback: false)
@@ -2096,7 +2107,9 @@ final class PlayerStore {
             type: completed ? "complete" : endType,
             song: currentSong,
             sourceID: historySourceID,
-            position: estimatedProgress()
+            position: estimatedProgress(),
+            volume: volume,
+            isOffline: isUsingDownloadedSource
         )
         historyRecorder.recordPlaybackDuration(
             song: currentSong,
@@ -2114,7 +2127,9 @@ final class PlayerStore {
         PlayEventLogger.shared.recordStart(
             song: currentSong,
             sourceID: historySourceID,
-            position: estimatedProgress()
+            position: estimatedProgress(),
+            volume: volume,
+            isOffline: isUsingDownloadedSource
         )
         historyRecorder.recordRecentPlayback(
             song: currentSong,

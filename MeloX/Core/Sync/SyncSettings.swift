@@ -80,7 +80,7 @@ final class SyncSettings {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let url = URL(string: trimmed),
-              url.scheme == "https" || url.scheme == "http",
+              url.scheme == "https",
               url.host != nil
         else { return nil }
         return url
@@ -121,7 +121,7 @@ private enum SyncKeychain {
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] =
-            kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(attributes as CFDictionary, nil)
     }
 }

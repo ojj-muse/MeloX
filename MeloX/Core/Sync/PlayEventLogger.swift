@@ -1,13 +1,15 @@
+import AVFoundation
 import Foundation
 
-/// Records playback events (start/pause/resume/seek/skip/complete) with
-/// actual listened seconds, queues them locally as JSONL, and uploads
-/// in batches to the sync receiver.
+/// Records playback events with actual listened seconds and unique
+/// coverage, queues them locally as JSONL, uploads in batches.
 ///
-/// `listened_s` is accumulated from wall-clock playing intervals, so
-/// seeking forward does not inflate it and pausing does not count.
-/// Only song metadata + positions are recorded — never credentials,
-/// cookies, request headers, or device identifiers.
+/// 口径说明（不信任上游 estimatedProgress 当收听秒数）：
+/// - listened_s 由播放区间墙钟累加，拖动/暂停不虚增；
+/// - unique_coverage_ratio 由实际听过的进度区间合并计算；
+/// - 播放中每 20 秒 checkpoint；启动时发现未闭合 session 则结算为
+///   interrupted_or_killed；单曲循环每轮新 play_session_id。
+/// 只记歌曲元数据与位置，绝不记凭据/Cookie/请求头/设备标识。
 @MainActor
 final class PlayEventLogger {
     static let shared = PlayEventLogger()
@@ -25,13 +27,24 @@ final class PlayEventLogger {
         let installID: String
         let seekFromS: Double?
         let seekToS: Double?
+        let playSessionID: String
+        let endReason: String?
+        let seekForwardSec: Double
+        let seekBackwardSec: Double
+        let uniqueCoverageRatio: Double
+        let isTrialPreview: Bool
+        let contextType: String
+        let contextID: Int?
+        let outputVolumeAvg: Double
+        let audioRoute: String
+        let localHour: Int
+        let playbackRate: Double
+        let isOffline: Bool
+        let liked: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case type
+            case type, title, artist, ts, liked
             case songID = "song_id"
-            case title
-            case artist
-            case ts
             case positionS = "position_s"
             case durationS = "duration_s"
             case listenedS = "listened_s"
@@ -39,7 +52,38 @@ final class PlayEventLogger {
             case installID = "install_id"
             case seekFromS = "seek_from_s"
             case seekToS = "seek_to_s"
+            case playSessionID = "play_session_id"
+            case endReason = "end_reason"
+            case seekForwardSec = "seek_forward_sec"
+            case seekBackwardSec = "seek_backward_sec"
+            case uniqueCoverageRatio = "unique_coverage_ratio"
+            case isTrialPreview = "is_trial_preview"
+            case contextType = "context_type"
+            case contextID = "context_id"
+            case outputVolumeAvg = "output_volume_avg"
+            case audioRoute = "audio_route"
+            case localHour = "local_hour"
+            case playbackRate = "playback_rate"
+            case isOffline = "is_offline"
         }
+    }
+
+    private struct OpenSession: Codable {
+        let playSessionID: String
+        let songID: Int
+        let title: String
+        let artist: String
+        let durationS: Double
+        let sourceID: Int?
+        let startedAt: Double
+        var lastPositionS: Double
+        var listenedS: Double
+        var seekForwardSec: Double
+        var seekBackwardSec: Double
+        var coverageRatio: Double
+        var isTrialPreview: Bool
+        var isOffline: Bool
+        var outputVolumeAvg: Double
     }
 
     private let maxQueued = 5_000
@@ -49,13 +93,23 @@ final class PlayEventLogger {
     private var nextRetryAt: Date?
     private var retryDelay: TimeInterval = 60
     private var flushLoop: Task<Void, Never>?
+    private var checkpointLoop: Task<Void, Never>?
 
-    // Current-song listening accumulation.
-    private var currentSongID: Int?
+    // Current session accumulation.
+    private var sessionID = UUID().uuidString
+    private var currentSong: Song?
+    private var currentSourceID: Int?
     private var playingSince: Date?
+    private var segmentStartPosition: TimeInterval = 0
     private var accumulatedListened: TimeInterval = 0
+    private var intervals: [(Double, Double)] = []
+    private var seekForwardTotal: Double = 0
+    private var seekBackwardTotal: Double = 0
+    private var lastVolume: Double = 1
+    private var lastIsOffline = false
+    private var sessionStartedAt = Date()
 
-    private var queueFileURL: URL {
+    private var syncDir: URL {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -65,55 +119,63 @@ final class PlayEventLogger {
             at: dir,
             withIntermediateDirectories: true
         )
-        return dir.appendingPathComponent("play-events.jsonl")
+        return dir
+    }
+
+    private var queueFileURL: URL {
+        syncDir.appendingPathComponent("play-events.jsonl")
+    }
+
+    private var openSessionURL: URL {
+        syncDir.appendingPathComponent("open-session.json")
     }
 
     private init() {
         loadQueue()
+        settleInterruptedSessionIfNeeded()
     }
 
-    // MARK: - Event hooks (called from PlayerStore)
+    // MARK: - Hooks (PlayerStore / LibraryStore)
 
-    func recordStart(song: Song, sourceID: Int?, position: TimeInterval) {
-        currentSongID = song.id
+    func recordStart(
+        song: Song,
+        sourceID: Int?,
+        position: TimeInterval,
+        volume: Double = 1,
+        isOffline: Bool = false
+    ) {
+        sessionID = UUID().uuidString
+        currentSong = song
+        currentSourceID = sourceID
         accumulatedListened = 0
+        intervals = []
+        seekForwardTotal = 0
+        seekBackwardTotal = 0
+        segmentStartPosition = position
         playingSince = Date()
-        append(
-            makeEvent(
-                type: "start",
-                song: song,
-                position: position,
-                sourceID: sourceID
-            )
-        )
+        sessionStartedAt = Date()
+        lastVolume = volume
+        lastIsOffline = isOffline
+        append(makeEvent(type: "start", song: song, position: position))
+        persistOpenSession(position: position)
+        startCheckpointLoop()
     }
 
     func recordPause(song: Song, sourceID: Int?, position: TimeInterval) {
-        settlePlayingInterval()
-        append(
-            makeEvent(
-                type: "pause",
-                song: song,
-                position: position,
-                sourceID: sourceID
-            )
-        )
+        settleSegment(endPosition: position)
+        append(makeEvent(type: "pause", song: song, position: position))
+        persistOpenSession(position: position)
     }
 
     func recordResume(song: Song, sourceID: Int?, position: TimeInterval) {
-        if currentSongID != song.id {
-            currentSongID = song.id
-            accumulatedListened = 0
+        if currentSong?.id != song.id {
+            recordStart(song: song, sourceID: sourceID, position: position)
+            return
         }
+        segmentStartPosition = position
         playingSince = Date()
-        append(
-            makeEvent(
-                type: "resume",
-                song: song,
-                position: position,
-                sourceID: sourceID
-            )
-        )
+        append(makeEvent(type: "resume", song: song, position: position))
+        startCheckpointLoop()
     }
 
     func recordSeek(
@@ -122,16 +184,28 @@ final class PlayEventLogger {
         from: TimeInterval,
         to: TimeInterval
     ) {
+        if to > from {
+            seekForwardTotal += to - from
+        } else {
+            seekBackwardTotal += from - to
+        }
+        if playingSince != nil {
+            settleSegment(endPosition: from)
+            segmentStartPosition = to
+            playingSince = Date()
+        } else {
+            segmentStartPosition = to
+        }
         append(
             makeEvent(
                 type: "seek",
                 song: song,
                 position: to,
-                sourceID: sourceID,
                 seekFrom: from,
                 seekTo: to
             )
         )
+        persistOpenSession(position: to)
     }
 
     /// type: skip_next / skip_prev / complete / stop
@@ -139,29 +213,60 @@ final class PlayEventLogger {
         type: String,
         song: Song,
         sourceID: Int?,
-        position: TimeInterval
+        position: TimeInterval,
+        volume: Double = 1,
+        isOffline: Bool = false
     ) {
-        settlePlayingInterval()
+        lastVolume = volume
+        lastIsOffline = isOffline
+        settleSegment(endPosition: position)
+        let reason: String
+        switch type {
+        case "complete": reason = "completed"
+        case "skip_next": reason = "user_skip_next"
+        case "skip_prev": reason = "user_prev"
+        default: reason = "user_select_other"
+        }
         append(
             makeEvent(
                 type: type,
                 song: song,
                 position: position,
-                sourceID: sourceID
+                endReason: reason
             )
         )
-        currentSongID = nil
+        currentSong = nil
         accumulatedListened = 0
+        intervals = []
+        try? FileManager.default.removeItem(at: openSessionURL)
+        checkpointLoop?.cancel()
+        checkpointLoop = nil
         Task { await flush() }
     }
 
-    // MARK: - Queue + upload
+    func recordLike(song: Song, liked: Bool, position: TimeInterval) {
+        append(
+            makeEvent(
+                type: liked ? "like" : "unlike",
+                song: song,
+                position: position,
+                liked: liked
+            )
+        )
+    }
 
-    private func settlePlayingInterval() {
-        if let since = playingSince {
-            accumulatedListened += max(0, Date().timeIntervalSince(since))
-            playingSince = nil
+    // MARK: - Accumulation
+
+    private func settleSegment(endPosition: TimeInterval) {
+        guard let since = playingSince else { return }
+        let elapsed = max(0, Date().timeIntervalSince(since))
+        accumulatedListened += elapsed
+        let start = segmentStartPosition
+        let end = max(start, min(endPosition, start + elapsed + 1))
+        if end > start {
+            intervals.append((start, end))
         }
+        playingSince = nil
     }
 
     private func currentListened() -> TimeInterval {
@@ -172,29 +277,187 @@ final class PlayEventLogger {
         return total
     }
 
+    private func currentPositionEstimate() -> TimeInterval {
+        guard let since = playingSince else { return segmentStartPosition }
+        return segmentStartPosition + max(0, Date().timeIntervalSince(since))
+    }
+
+    private func coverageRatio(duration: Double) -> Double {
+        guard duration > 0 else { return 0 }
+        var all = intervals
+        if playingSince != nil {
+            let end = currentPositionEstimate()
+            if end > segmentStartPosition {
+                all.append((segmentStartPosition, end))
+            }
+        }
+        let sorted = all.sorted { $0.0 < $1.0 }
+        var covered = 0.0
+        var cursor = -1.0
+        for (start, end) in sorted {
+            let s = max(start, cursor)
+            if end > s {
+                covered += end - s
+                cursor = end
+            }
+        }
+        return min(1, covered / duration)
+    }
+
     private func makeEvent(
         type: String,
         song: Song,
         position: TimeInterval,
-        sourceID: Int?,
+        endReason: String? = nil,
         seekFrom: TimeInterval? = nil,
-        seekTo: TimeInterval? = nil
+        seekTo: TimeInterval? = nil,
+        liked: Bool? = nil
     ) -> Event {
-        Event(
+        let duration = Double(song.durationMS) / 1_000
+        let dedicated = SyncSettings.shared.dedicatedPlaylistID
+        let contextType: String
+        if let sourceID = currentSourceID, dedicated > 0,
+           sourceID == dedicated {
+            contextType = "dedicated_playlist"
+        } else if currentSourceID != nil {
+            contextType = "playlist_or_album"
+        } else {
+            contextType = "unknown"
+        }
+        return Event(
             type: type,
             songID: song.id,
             title: song.name,
             artist: song.artists.map(\.name).joined(separator: "/"),
             ts: Date().timeIntervalSince1970,
             positionS: max(0, position),
-            durationS: Double(song.durationMS) / 1_000,
+            durationS: duration,
             listenedS: currentListened(),
-            sourceID: sourceID,
+            sourceID: currentSourceID,
             installID: SyncSettings.shared.installID,
             seekFromS: seekFrom,
-            seekToS: seekTo
+            seekToS: seekTo,
+            playSessionID: sessionID,
+            endReason: endReason,
+            seekForwardSec: seekForwardTotal,
+            seekBackwardSec: seekBackwardTotal,
+            uniqueCoverageRatio: coverageRatio(duration: duration),
+            // fee 1=VIP / 4=付费专辑：无会员时为试听的启发式标记
+            isTrialPreview: song.fee == 1 || song.fee == 4,
+            contextType: contextType,
+            contextID: currentSourceID,
+            outputVolumeAvg: lastVolume,
+            audioRoute: Self.audioRouteText(),
+            localHour: Calendar.current.component(.hour, from: Date()),
+            playbackRate: 1.0,
+            isOffline: lastIsOffline,
+            liked: liked
         )
     }
+
+    private static func audioRouteText() -> String {
+        #if os(iOS)
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        #else
+        return ""
+        #endif
+    }
+
+    // MARK: - Checkpoint + interrupted session
+
+    private func startCheckpointLoop() {
+        checkpointLoop?.cancel()
+        checkpointLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard let self, let song = self.currentSong,
+                      self.playingSince != nil
+                else { continue }
+                let position = self.currentPositionEstimate()
+                self.append(
+                    self.makeEvent(
+                        type: "checkpoint",
+                        song: song,
+                        position: position
+                    )
+                )
+                self.persistOpenSession(position: position)
+            }
+        }
+    }
+
+    private func persistOpenSession(position: TimeInterval) {
+        guard let song = currentSong else { return }
+        let open = OpenSession(
+            playSessionID: sessionID,
+            songID: song.id,
+            title: song.name,
+            artist: song.artists.map(\.name).joined(separator: "/"),
+            durationS: Double(song.durationMS) / 1_000,
+            sourceID: currentSourceID,
+            startedAt: sessionStartedAt.timeIntervalSince1970,
+            lastPositionS: position,
+            listenedS: currentListened(),
+            seekForwardSec: seekForwardTotal,
+            seekBackwardSec: seekBackwardTotal,
+            coverageRatio: coverageRatio(
+                duration: Double(song.durationMS) / 1_000
+            ),
+            isTrialPreview: song.fee == 1 || song.fee == 4,
+            isOffline: lastIsOffline,
+            outputVolumeAvg: lastVolume
+        )
+        if let data = try? JSONEncoder().encode(open) {
+            try? data.write(to: openSessionURL, atomically: true)
+        }
+    }
+
+    private func settleInterruptedSessionIfNeeded() {
+        guard let data = try? Data(contentsOf: openSessionURL),
+              let open = try? JSONDecoder().decode(
+                  OpenSession.self,
+                  from: data
+              )
+        else { return }
+        try? FileManager.default.removeItem(at: openSessionURL)
+        guard SyncSettings.shared.isEnabled else { return }
+        let dedicated = SyncSettings.shared.dedicatedPlaylistID
+        let event = Event(
+            type: "session_end",
+            songID: open.songID,
+            title: open.title,
+            artist: open.artist,
+            ts: Date().timeIntervalSince1970,
+            positionS: open.lastPositionS,
+            durationS: open.durationS,
+            listenedS: open.listenedS,
+            sourceID: open.sourceID,
+            installID: SyncSettings.shared.installID,
+            seekFromS: nil,
+            seekToS: nil,
+            playSessionID: open.playSessionID,
+            endReason: "interrupted_or_killed",
+            seekForwardSec: open.seekForwardSec,
+            seekBackwardSec: open.seekBackwardSec,
+            uniqueCoverageRatio: open.coverageRatio,
+            isTrialPreview: open.isTrialPreview,
+            contextType: (open.sourceID != nil && open.sourceID == dedicated)
+                ? "dedicated_playlist"
+                : (open.sourceID != nil ? "playlist_or_album" : "unknown"),
+            contextID: open.sourceID,
+            outputVolumeAvg: open.outputVolumeAvg,
+            audioRoute: Self.audioRouteText(),
+            localHour: Calendar.current.component(.hour, from: Date()),
+            playbackRate: 1.0,
+            isOffline: open.isOffline,
+            liked: nil
+        )
+        queue.append(event)
+        appendToFile(event)
+    }
+
+    // MARK: - Queue + upload
 
     private func append(_ event: Event) {
         guard SyncSettings.shared.isEnabled else { return }
@@ -220,13 +483,12 @@ final class PlayEventLogger {
 
         let batch = Array(queue.prefix(batchSize))
         do {
-            let encoder = JSONEncoder()
-            let eventsData = try encoder.encode(batch)
+            let eventsData = try JSONEncoder().encode(batch)
             let eventsJSON = try JSONSerialization.jsonObject(
                 with: eventsData
             )
             try await SyncClient.post(
-                path: "v1/events",
+                path: "v1/app/events",
                 json: ["events": eventsJSON]
             )
             queue.removeFirst(batch.count)
@@ -255,8 +517,6 @@ final class PlayEventLogger {
             }
         }
     }
-
-    // MARK: - Persistence
 
     private func loadQueue() {
         guard let data = try? Data(contentsOf: queueFileURL),

@@ -553,6 +553,11 @@ final class LibraryStore {
         }
         let wasLiked = contains(song: song)
         guard isLiked != wasLiked else { return }
+        PlayEventLogger.shared.recordLike(
+            song: song,
+            liked: isLiked,
+            position: 0
+        )
         setLocalSong(song, isLiked: isLiked)
         if let write = favoriteWrites[song.id] {
             write.desired = isLiked
