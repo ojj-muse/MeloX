@@ -2,6 +2,7 @@ import Foundation
 import Observation
 #if os(iOS)
 import UIKit
+import os
 #endif
 
 /// Pulls whitelisted tasks from the sync receiver when the app becomes
@@ -66,7 +67,13 @@ final class TaskRunner {
 
     private func saveLedger() {
         if let data = try? JSONEncoder().encode(ledger) {
-            try? data.write(to: ledgerURL, options: .atomic)
+            try? data.write(
+                to: ledgerURL,
+                options: [
+                    .atomic,
+                    .completeFileProtectionUntilFirstUserAuthentication,
+                ]
+            )
         }
     }
 
@@ -129,8 +136,14 @@ final class TaskRunner {
                 await report(task, status: "rejected", detail: "no valid kinds")
                 return
             }
-            await snapshotSyncer.sync(kinds: kinds)
-            await report(task, status: "done", detail: kinds.joined(separator: ","))
+            let ran = await snapshotSyncer.sync(kinds: kinds, force: true)
+            await report(
+                task,
+                status: ran ? "done" : "failed",
+                detail: ran
+                    ? kinds.joined(separator: ",")
+                    : "snapshot sync busy or inactive"
+            )
         default:
             await report(
                 task,
@@ -282,6 +295,10 @@ final class SyncCoordinator {
     }
 
     private var lastActiveAt: Date?
+    // 整条同步序列 single-flight：前台/手动/后台触发互斥，
+    // 手动同步撞上正在跑的序列时排队补跑一次全量，不丢弃。
+    private var isSequenceRunning = false
+    private var pendingManualSync = false
 
     func appBecameActive() {
         guard SyncSettings.shared.isActive else { return }
@@ -293,23 +310,35 @@ final class SyncCoordinator {
         lastActiveAt = Date()
         Task {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            // 优先级：埋点上报 → 任务执行/回执 → 增量快照
-            await PlayEventLogger.shared.flush()
-            await taskRunner.runIfNeeded()
-            await snapshotSyncer.syncIfStale()
+            await runSequence(manual: false)
         }
     }
 
     func appEnteredBackground() {
         #if os(iOS)
         let box = BackgroundTaskBox()
-        box.id = UIApplication.shared.beginBackgroundTask {
-            UIApplication.shared.endBackgroundTask(box.id)
+        let bgID = UIApplication.shared.beginBackgroundTask {
+            // 过期：原子取走 ID 与同步 Task，取消同步并结束后台任务。
+            let (expiredID, syncTask) = box.expire()
+            syncTask?.cancel()
+            if expiredID != .invalid {
+                UIApplication.shared.endBackgroundTask(expiredID)
+            }
         }
-        Task {
+        box.setID(bgID)
+        let syncTask = Task {
             await PlayEventLogger.shared.flush()
             await taskRunner.runIfNeeded()
-            UIApplication.shared.endBackgroundTask(box.id)
+            // 正常完成：原子 takeAndInvalidate，与过期路径互斥，
+            // 保证 endBackgroundTask 只调用一次。
+            let finishedID = box.takeAndInvalidate()
+            if finishedID != .invalid {
+                UIApplication.shared.endBackgroundTask(finishedID)
+            }
+        }
+        if box.setTask(syncTask) {
+            // 注册 Task 前已过期：立即取消，不让它继续跑。
+            syncTask.cancel()
         }
         #else
         Task {
@@ -319,23 +348,88 @@ final class SyncCoordinator {
     }
 
     func manualSync() {
-        Task {
+        Task { await runSequence(manual: true) }
+    }
+
+    private func runSequence(manual: Bool) async {
+        if isSequenceRunning {
+            if manual { pendingManualSync = true }
+            return
+        }
+        isSequenceRunning = true
+        defer { isSequenceRunning = false }
+        var manual = manual
+        while true {
+            // 优先级：埋点上报 → 任务执行/回执 → 快照
             await PlayEventLogger.shared.flush()
-            await taskRunner.runIfNeeded(force: true)
-            // 手动同步强制全量：绕过 TTL，预算给足全部 kind
-            // （仍在 SnapshotSyncer 内串行错峰 0.5s 防风控）。
-            await snapshotSyncer.sync(
-                kinds: SnapshotSyncer.allKinds,
-                budget: SnapshotSyncer.allKinds.count + 1
-            )
+            await taskRunner.runIfNeeded(force: manual)
+            if manual {
+                // 手动同步强制全量：绕过 TTL 与失败退避，预算给足
+                // 全部 kind（仍串行错峰 0.5s 防风控）。
+                await snapshotSyncer.sync(
+                    kinds: SnapshotSyncer.allKinds,
+                    budget: SnapshotSyncer.allKinds.count + 2,
+                    force: true
+                )
+            } else {
+                await snapshotSyncer.syncIfStale()
+            }
+            if pendingManualSync {
+                pendingManualSync = false
+                manual = true
+                continue
+            }
+            break
         }
     }
 }
 
 #if os(iOS)
-/// Holds the background-task identifier so the expiration handler and
-/// the flush task can share it without capturing a mutable var.
+/// 后台任务 ID + 同步 Task 的共享盒子。过期 handler 在任意队列
+/// 调用、完成路径在 MainActor 调用，所有状态经 unfair lock 同步；
+/// takeAndInvalidate/expire 原子取走并置 invalid，防双重
+/// endBackgroundTask 与泄漏。
 private nonisolated final class BackgroundTaskBox: @unchecked Sendable {
-    var id: UIBackgroundTaskIdentifier = .invalid
+    private nonisolated struct State: Sendable {
+        var id: UIBackgroundTaskIdentifier = .invalid
+        var task: Task<Void, Never>?
+        var expired = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func setID(_ id: UIBackgroundTaskIdentifier) {
+        lock.withLock { $0.id = id }
+    }
+
+    /// Returns true if already expired (caller must cancel the task).
+    func setTask(_ task: Task<Void, Never>) -> Bool {
+        lock.withLock { state in
+            state.task = task
+            return state.expired
+        }
+    }
+
+    /// 正常完成路径：原子取走 ID 并失效。
+    func takeAndInvalidate() -> UIBackgroundTaskIdentifier {
+        lock.withLock { state in
+            let id = state.id
+            state.id = .invalid
+            state.task = nil
+            return id
+        }
+    }
+
+    /// 过期路径：原子取走 ID 与 Task 并标记过期。
+    func expire() -> (UIBackgroundTaskIdentifier, Task<Void, Never>?) {
+        lock.withLock { state in
+            let id = state.id
+            let task = state.task
+            state.id = .invalid
+            state.task = nil
+            state.expired = true
+            return (id, task)
+        }
+    }
 }
 #endif

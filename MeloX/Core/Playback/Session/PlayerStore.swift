@@ -1742,6 +1742,15 @@ final class PlayerStore {
             sample.position
         )
         progress = measuredProgress
+        // 同步埋点：真实 playhead 步进采样（listened_s 钳位口径）
+        if let currentSong, currentSong.id > 0,
+           !currentSong.isPodcastProgram {
+            PlayEventLogger.shared.recordProgressSample(
+                songID: currentSong.id,
+                position: measuredProgress,
+                rate: sample.rate
+            )
+        }
         if sample.origin == .periodic {
             playbackTimelineClock.synchronizePeriodic(
                 to: measuredProgress,

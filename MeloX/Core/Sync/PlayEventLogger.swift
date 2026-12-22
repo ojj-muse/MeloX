@@ -41,6 +41,10 @@ final class PlayEventLogger {
         let playbackRate: Double
         let isOffline: Bool
         let liked: Bool?
+        // 幂等键：生成即落盘、重发不变，接收端按此去重。
+        var eventID: String = UUID().uuidString
+        // playhead 停滞（缓冲/卡顿）累计秒，与 listened_s 分开记。
+        var stallS: Double = 0
 
         enum CodingKeys: String, CodingKey {
             case type, title, artist, ts, liked
@@ -65,6 +69,8 @@ final class PlayEventLogger {
             case localHour = "local_hour"
             case playbackRate = "playback_rate"
             case isOffline = "is_offline"
+            case eventID = "event_id"
+            case stallS = "stall_s"
         }
     }
 
@@ -84,6 +90,7 @@ final class PlayEventLogger {
         var isTrialPreview: Bool
         var isOffline: Bool
         var outputVolumeAvg: Double
+        var stallS: Double?
     }
 
     private let maxQueued = 5_000
@@ -101,6 +108,10 @@ final class PlayEventLogger {
     private var playingSinceUptime: TimeInterval?
     private var segmentStartPosition: TimeInterval = 0
     private var accumulatedListened: TimeInterval = 0
+    private var stallTotal: TimeInterval = 0
+    private var lastSamplePosition: TimeInterval = 0
+    private var lastSampleUptime: TimeInterval?
+    private var nextBatchLimit = 50
     private var intervals: [(Double, Double)] = []
     private var seekForwardTotal: Double = 0
     private var seekBackwardTotal: Double = 0
@@ -118,6 +129,15 @@ final class PlayEventLogger {
         try? FileManager.default.createDirectory(
             at: dir,
             withIntermediateDirectories: true
+        )
+        // 锁屏后首次解锁前也不可读；首次解锁后后台可写。
+        try? FileManager.default.setAttributes(
+            [
+                .protectionKey:
+                    FileProtectionType
+                        .completeUntilFirstUserAuthentication
+            ],
+            ofItemAtPath: dir.path
         )
         return dir
     }
@@ -150,10 +170,13 @@ final class PlayEventLogger {
         currentSong = song
         currentSourceID = sourceID
         accumulatedListened = 0
+        stallTotal = 0
         intervals = []
         seekForwardTotal = 0
         seekBackwardTotal = 0
         segmentStartPosition = position
+        lastSamplePosition = position
+        lastSampleUptime = ProcessInfo.processInfo.systemUptime
         playingSinceUptime = ProcessInfo.processInfo.systemUptime
         sessionStartedAt = Date()
         lastVolume = volume
@@ -175,6 +198,8 @@ final class PlayEventLogger {
             return
         }
         segmentStartPosition = position
+        lastSamplePosition = position
+        lastSampleUptime = ProcessInfo.processInfo.systemUptime
         playingSinceUptime = ProcessInfo.processInfo.systemUptime
         append(makeEvent(type: "resume", song: song, position: position))
         startCheckpointLoop()
@@ -194,9 +219,13 @@ final class PlayEventLogger {
         if playingSinceUptime != nil {
             settleSegment(endPosition: from)
             segmentStartPosition = to
+            lastSamplePosition = to
+            lastSampleUptime = ProcessInfo.processInfo.systemUptime
             playingSinceUptime = ProcessInfo.processInfo.systemUptime
         } else {
             segmentStartPosition = to
+            lastSamplePosition = to
+            lastSampleUptime = nil
         }
         append(
             makeEvent(
@@ -243,6 +272,8 @@ final class PlayEventLogger {
         )
         currentSong = nil
         accumulatedListened = 0
+        stallTotal = 0
+        lastSampleUptime = nil
         intervals = []
         try? FileManager.default.removeItem(at: openSessionURL)
         checkpointLoop?.cancel()
@@ -266,50 +297,74 @@ final class PlayEventLogger {
 
     // MARK: - Accumulation
 
-    private func settleSegment(endPosition: TimeInterval) {
-        guard let since = playingSinceUptime else { return }
-        let elapsed = min(
-            3_600,
-            max(0, ProcessInfo.processInfo.systemUptime - since)
-        )
-        accumulatedListened += elapsed
-        let start = segmentStartPosition
-        let end = max(start, min(endPosition, start + elapsed + 1))
-        if end > start {
-            intervals.append((start, end))
+    /// 真实 playhead 采样（PlayerStore 时钟样本薄钩子）：
+    /// listened_s 只按 playhead 步进累加并钳位，停滞计 stall，
+    /// seek/切歌造成的跳变不计。单调时钟算步进间隔。
+    func recordProgressSample(songID: Int, position: TimeInterval, rate: Double = 1) {
+        guard playingSinceUptime != nil, currentSong?.id == songID,
+              position.isFinite, position >= 0
+        else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        defer {
+            lastSamplePosition = position
+            lastSampleUptime = now
         }
+        guard let lastUptime = lastSampleUptime else { return }
+        let dt = min(60, max(0, now - lastUptime))
+        let dPos = position - lastSamplePosition
+        if dPos <= 0 {
+            // playhead 没动：缓冲/卡顿停滞（回退多为 seek 残影，不计）
+            if dPos == 0 { stallTotal += dt }
+            return
+        }
+        // 步进钳位：最多 dt*rate + 1s 容差，超出视为跳变只计容差内。
+        let counted = min(dPos, dt * max(rate, 0) + 1)
+        accumulatedListened += counted
+        intervals.append(
+            (lastSamplePosition, lastSamplePosition + counted)
+        )
+        if dt > counted {
+            stallTotal += dt - counted
+        }
+    }
+
+    private func settleSegment(endPosition: TimeInterval) {
+        guard playingSinceUptime != nil else { return }
+        // 结算尾段同样按 playhead 步进钳位，不按墙钟虚增。
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(
+            3_600,
+            max(0, now - (lastSampleUptime ?? now))
+        )
+        let dPos = endPosition - lastSamplePosition
+        if dPos > 0 {
+            let counted = min(dPos, dt + 1)
+            accumulatedListened += counted
+            intervals.append(
+                (lastSamplePosition, lastSamplePosition + counted)
+            )
+            if dt > counted {
+                stallTotal += dt - counted
+            }
+        } else if dPos == 0 {
+            stallTotal += dt
+        }
+        lastSamplePosition = endPosition
+        lastSampleUptime = nil
         playingSinceUptime = nil
     }
 
     private func currentListened() -> TimeInterval {
-        var total = accumulatedListened
-        if let since = playingSinceUptime {
-            total += min(
-                3_600,
-                max(0, ProcessInfo.processInfo.systemUptime - since)
-            )
-        }
-        return total
+        accumulatedListened
     }
 
     private func currentPositionEstimate() -> TimeInterval {
-        guard let since = playingSinceUptime else {
-            return segmentStartPosition
-        }
-        return segmentStartPosition
-            + min(3_600, max(0, ProcessInfo.processInfo.systemUptime - since))
+        lastSamplePosition
     }
 
     private func coverageRatio(duration: Double) -> Double {
         guard duration > 0 else { return 0 }
-        var all = intervals
-        if playingSinceUptime != nil {
-            let end = currentPositionEstimate()
-            if end > segmentStartPosition {
-                all.append((segmentStartPosition, end))
-            }
-        }
-        let sorted = all.sorted { $0.0 < $1.0 }
+        let sorted = intervals.sorted { $0.0 < $1.0 }
         var covered = 0.0
         var cursor = -1.0
         for (start, end) in sorted {
@@ -371,7 +426,8 @@ final class PlayEventLogger {
             localHour: Calendar.current.component(.hour, from: Date()),
             playbackRate: 1.0,
             isOffline: lastIsOffline,
-            liked: liked
+            liked: liked,
+            stallS: stallTotal
         )
     }
 
@@ -423,10 +479,17 @@ final class PlayEventLogger {
                 && playableDurationS <= 65
                 && Double(song.durationMS) / 1_000 >= 90,
             isOffline: lastIsOffline,
-            outputVolumeAvg: lastVolume
+            outputVolumeAvg: lastVolume,
+            stallS: stallTotal
         )
         if let data = try? JSONEncoder().encode(open) {
-            try? data.write(to: openSessionURL, options: .atomic)
+            try? data.write(
+                to: openSessionURL,
+                options: [
+                    .atomic,
+                    .completeFileProtectionUntilFirstUserAuthentication,
+                ]
+            )
         }
     }
 
@@ -468,7 +531,8 @@ final class PlayEventLogger {
             localHour: Calendar.current.component(.hour, from: Date()),
             playbackRate: 1.0,
             isOffline: open.isOffline,
-            liked: nil
+            liked: nil,
+            stallS: open.stallS ?? 0
         )
         queue.append(event)
         appendToFile(event)
@@ -491,13 +555,15 @@ final class PlayEventLogger {
     }
 
     func flush() async {
+        // single-flight：并发 flush 直接返回，队列由正在跑的负责。
         guard !isFlushing, !queue.isEmpty, SyncSettings.shared.isActive
         else { return }
         if let nextRetryAt, Date() < nextRetryAt { return }
         isFlushing = true
         defer { isFlushing = false }
 
-        let batch = Array(queue.prefix(batchSize))
+        let batch = Array(queue.prefix(nextBatchLimit))
+        let sentIDs = Set(batch.map(\.eventID))
         do {
             let eventsData = try JSONEncoder().encode(batch)
             let eventsJSON = try JSONSerialization.jsonObject(
@@ -507,8 +573,11 @@ final class PlayEventLogger {
                 path: "v1/app/events",
                 json: ["events": eventsJSON]
             )
-            queue.removeFirst(batch.count)
+            // 按 sentIDs 精准出队：await 期间新入队/上限裁剪
+            // 都不会误删未发送事件；重发靠 event_id 幂等去重。
+            queue.removeAll { sentIDs.contains($0.eventID) }
             persistQueue()
+            nextBatchLimit = batchSize
             retryDelay = 60
             nextRetryAt = nil
             SyncSettings.shared.lastStatus =
@@ -524,18 +593,15 @@ final class PlayEventLogger {
                 "同步令牌失效，请在设置页重填 · \(Self.timeText())"
         } catch SyncClient.SyncError.badStatus(let code)
             where code == 400 || code == 413 || code == 422 {
-            // 毒药事件：拆半定位，单条进死信文件防队头阻塞
+            // 毒药事件：只缩小下一批定位，不动队列本身
+            // （旧实现拆半重组队列会丢掉后半批）。
             if batch.count == 1 {
                 writeDeadLetter(batch[0])
-                queue.removeFirst(1)
+                queue.removeAll { sentIDs.contains($0.eventID) }
                 persistQueue()
+                nextBatchLimit = batchSize
             } else {
-                let half = Array(batch.prefix(batch.count / 2))
-                queue = half + Array(queue.dropFirst(batch.count))
-                // 下一轮只发前半批定位
-                nextRetryAt = nil
-                Task { await flush() }
-                return
+                nextBatchLimit = max(1, batch.count / 2)
             }
             SyncSettings.shared.lastStatus =
                 "已隔离异常事件 · \(Self.timeText())"
@@ -543,6 +609,7 @@ final class PlayEventLogger {
                 Task { await flush() }
             }
         } catch {
+            // 429/5xx/网络错误：指数退避，队列原样保留。
             nextRetryAt = Date().addingTimeInterval(retryDelay)
             retryDelay = min(retryDelay * 5, 1_800)
             SyncSettings.shared.lastStatus =
@@ -558,10 +625,14 @@ final class PlayEventLogger {
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data + Data("\n".utf8))
         } else {
-            try? (data + Data("\n".utf8)).write(to: url)
+            try? (data + Data("\n".utf8)).write(
+                to: url,
+                options: [
+                    .completeFileProtectionUntilFirstUserAuthentication
+                ]
+            )
         }
     }
-
 
     private func loadQueue() {
         guard let data = try? Data(contentsOf: queueFileURL),
@@ -569,7 +640,11 @@ final class PlayEventLogger {
         else { return }
         let decoder = JSONDecoder()
         var loaded: [Event] = []
+        var needsPersist = false
         for line in text.split(separator: "\n") {
+            if !line.contains("\"event_id\"") {
+                needsPersist = true
+            }
             if let event = try? decoder.decode(
                 Event.self,
                 from: Data(line.utf8)
@@ -580,6 +655,11 @@ final class PlayEventLogger {
         queue = loaded
         if queue.count > maxQueued {
             queue = Array(queue.suffix(maxQueued))
+            needsPersist = true
+        }
+        // 旧队列补生成的 event_id 立即落盘冻结，重发不变。
+        if needsPersist {
+            persistQueue()
         }
     }
 
@@ -591,7 +671,12 @@ final class PlayEventLogger {
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data + Data("\n".utf8))
         } else {
-            try? (data + Data("\n".utf8)).write(to: url)
+            try? (data + Data("\n".utf8)).write(
+                to: url,
+                options: [
+                    .completeFileProtectionUntilFirstUserAuthentication
+                ]
+            )
         }
     }
 
@@ -604,14 +689,61 @@ final class PlayEventLogger {
                 lines.append(line)
             }
         }
-        try? lines.joined(separator: "\n")
+        let text = lines.joined(separator: "\n")
             .appending(lines.isEmpty ? "" : "\n")
-            .write(to: queueFileURL, atomically: true, encoding: .utf8)
+        try? Data(text.utf8).write(
+            to: queueFileURL,
+            options: [
+                .atomic,
+                .completeFileProtectionUntilFirstUserAuthentication,
+            ]
+        )
     }
 
     private nonisolated static func timeText() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: Date())
+    }
+}
+
+/// Backward-compatible decoding: queue files written before event_id /
+/// stall_s existed must still load (missing event_id gets a fresh UUID
+/// once, then loadQueue persists it so resends stay idempotent).
+extension PlayEventLogger.Event {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        type = try c.decode(String.self, forKey: .type)
+        songID = try c.decode(Int.self, forKey: .songID)
+        title = try c.decode(String.self, forKey: .title)
+        artist = try c.decode(String.self, forKey: .artist)
+        ts = try c.decode(Double.self, forKey: .ts)
+        positionS = try c.decode(Double.self, forKey: .positionS)
+        durationS = try c.decode(Double.self, forKey: .durationS)
+        listenedS = try c.decode(Double.self, forKey: .listenedS)
+        sourceID = try c.decodeIfPresent(Int.self, forKey: .sourceID)
+        installID = try c.decode(String.self, forKey: .installID)
+        seekFromS = try c.decodeIfPresent(Double.self, forKey: .seekFromS)
+        seekToS = try c.decodeIfPresent(Double.self, forKey: .seekToS)
+        playSessionID = try c.decode(String.self, forKey: .playSessionID)
+        endReason = try c.decodeIfPresent(String.self, forKey: .endReason)
+        seekForwardSec = try c.decode(Double.self, forKey: .seekForwardSec)
+        seekBackwardSec = try c.decode(Double.self, forKey: .seekBackwardSec)
+        uniqueCoverageRatio = try c.decode(
+            Double.self,
+            forKey: .uniqueCoverageRatio
+        )
+        isTrialPreview = try c.decode(Bool.self, forKey: .isTrialPreview)
+        contextType = try c.decode(String.self, forKey: .contextType)
+        contextID = try c.decodeIfPresent(Int.self, forKey: .contextID)
+        outputVolumeAvg = try c.decode(Double.self, forKey: .outputVolumeAvg)
+        audioRoute = try c.decode(String.self, forKey: .audioRoute)
+        localHour = try c.decode(Int.self, forKey: .localHour)
+        playbackRate = try c.decode(Double.self, forKey: .playbackRate)
+        isOffline = try c.decode(Bool.self, forKey: .isOffline)
+        liked = try c.decodeIfPresent(Bool.self, forKey: .liked)
+        eventID = try c.decodeIfPresent(String.self, forKey: .eventID)
+            ?? UUID().uuidString
+        stallS = try c.decodeIfPresent(Double.self, forKey: .stallS) ?? 0
     }
 }
