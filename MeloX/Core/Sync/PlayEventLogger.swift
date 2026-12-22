@@ -426,7 +426,7 @@ final class PlayEventLogger {
             outputVolumeAvg: lastVolume
         )
         if let data = try? JSONEncoder().encode(open) {
-            try? data.write(to: openSessionURL, atomically: true)
+            try? data.write(to: openSessionURL, options: .atomic)
         }
     }
 
