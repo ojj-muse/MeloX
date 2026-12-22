@@ -1,3 +1,4 @@
+#if false // iOS 27.1 ArrangementView unavailable in Xcode 26 SDK (ci-macos26)
 import SwiftUI
 
 @available(iOS 27.1, *)
@@ -150,3 +151,5 @@ struct NowPlayingAdaptiveView: View {
         .accessibilityAddTraits(page == destination ? .isSelected : [])
     }
 }
+
+#endif

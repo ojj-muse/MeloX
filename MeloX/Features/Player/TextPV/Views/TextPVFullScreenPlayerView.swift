@@ -13,20 +13,9 @@ struct TextPVFullScreenPlayerView: View {
     let onToggleInterface: () -> Void
 
     var body: some View {
-        Group {
-            if #available(iOS 27.1, *) {
-                ArrangementView {
-                    chrome
-                } secondary: {
-                    lyricsContent
-                }
-                .arrangementViewStyle(.overlay)
-            } else {
-                ZStack {
-                    lyricsContent
-                    chrome
-                }
-            }
+        ZStack {
+            lyricsContent
+            chrome
         }
         .background {
             Color.black.ignoresSafeArea()

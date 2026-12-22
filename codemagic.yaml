@@ -1,0 +1,13 @@
+workflows:
+  melox-ios-unsigned:
+    name: MeloX iOS unsigned
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build unsigned IPA
+        script: bash build_ios_unsigned.sh
+    artifacts:
+      - build/MeloX-iOS-unsigned.ipa
+      - build/MeloX-iOS-no-watch-unsigned.ipa

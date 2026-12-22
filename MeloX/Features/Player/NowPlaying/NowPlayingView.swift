@@ -143,13 +143,8 @@ struct NowPlayingView: View {
         } action: { size in
             viewportSize = size
         }
-        .onGeometryChange(for: Bool.self) { proxy in
-            if #available(iOS 27.1, *) {
-                // Keep the inner-display layout stable while the fold flattens.
-                !proxy.reservedRegions(kind: .division, options: .includeInactive).isEmpty
-            } else {
-                false
-            }
+        .onGeometryChange(for: Bool.self) { _ in
+            false
         } action: { hasDivision in
             hasDisplayDivision = hasDivision
         }

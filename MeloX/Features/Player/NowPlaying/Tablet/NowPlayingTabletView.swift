@@ -18,20 +18,6 @@ struct NowPlayingTabletView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if #available(iOS 27.1, *), hasDisplayDivision {
-                NowPlayingAdaptiveView(
-                    page: $page,
-                    pageTransition: pageTransition,
-                    song: song,
-                    lyrics: lyrics,
-                    lyricError: lyricError,
-                    highlightedLyricID: highlightedLyricID,
-                    artworkNamespace: artworkNamespace,
-                    onDismiss: onDismiss,
-                    onExpandLyrics: onExpandLyrics,
-                    onLyricsContentPrepared: onLyricsContentPrepared
-                )
-            } else {
                 GeometryReader { proxy in
                     let layout = NowPlayingTabletLayout(viewport: proxy.size)
 
@@ -40,7 +26,6 @@ struct NowPlayingTabletView: View {
                         .clipped()
                 }
                 .transition(.opacity)
-            }
         }
     }
 
