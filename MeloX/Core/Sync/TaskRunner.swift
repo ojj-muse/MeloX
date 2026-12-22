@@ -12,6 +12,8 @@ import os
 /// - playlist_add / playlist_remove: only against the locally
 ///   configured dedicated playlist ID; anything else is rejected.
 /// - snapshot_request: only known snapshot kinds.
+/// - search_song: read-only candidate search (id/title/artist/album/
+///   duration/fee/playable), writes nothing anywhere.
 /// Everything else (like/favorite, other playlists, playback control,
 /// arbitrary API) is rejected with a receipt and never executed.
 @MainActor
@@ -22,9 +24,11 @@ final class TaskRunner {
         let playlistID: Int?
         let songIDs: [Int]?
         let kinds: [String]?
+        let query: String?
+        let limit: Int?
 
         enum CodingKeys: String, CodingKey {
-            case id, type, kinds
+            case id, type, kinds, query, limit
             case playlistID = "playlist_id"
             case songIDs = "song_ids"
         }
@@ -129,6 +133,8 @@ final class TaskRunner {
         switch task.type {
         case "playlist_add", "playlist_remove":
             await executePlaylistTask(task)
+        case "search_song":
+            await executeSearchTask(task)
         case "snapshot_request":
             let validKinds = Set(SnapshotSyncer.allKinds)
             let kinds = (task.kinds ?? []).filter { validKinds.contains($0) }
@@ -150,6 +156,65 @@ final class TaskRunner {
                 status: "rejected",
                 detail: "task type not whitelisted"
             )
+        }
+    }
+
+    /// Read-only candidate verification: search by keyword and report
+    /// candidates so the server can confirm a real song_id, its
+    /// title/artist and playability before any playlist_add is built.
+    /// No writes: no playlist, like, playback or history mutation.
+    private func executeSearchTask(_ task: SyncTask) async {
+        let query = (task.query ?? "").trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !query.isEmpty, query.count <= 100 else {
+            await report(task, status: "rejected", detail: "bad query")
+            return
+        }
+        let limit = min(max(task.limit ?? 10, 1), 20)
+        do {
+            let payload = try await api.search(
+                query,
+                kind: .songs,
+                limit: limit
+            )
+            var candidates: [[String: Any]] = []
+            for song in payload.songs ?? [] where song.id > 0 {
+                var item: [String: Any] = [
+                    "id": song.id,
+                    "title": song.name,
+                    "artist": song.artistText,
+                    "duration_s": song.durationMS / 1_000,
+                ]
+                if let album = song.album {
+                    item["album"] = album.name
+                }
+                if let fee = song.fee {
+                    item["fee"] = fee
+                } else {
+                    item["fee"] = NSNull()
+                }
+                // Playable only when the search payload actually
+                // carries audio-resource info; unknown stays null
+                // rather than guessing from fee.
+                if let supports = song.audioAvailability.supports(
+                    apiLevel: "standard"
+                ) {
+                    item["playable"] = supports
+                } else {
+                    item["playable"] = NSNull()
+                }
+                candidates.append(item)
+                if candidates.count >= limit { break }
+            }
+            await report(
+                task,
+                status: "done",
+                detail: "candidates=\(candidates.count)",
+                data: candidates
+            )
+        } catch {
+            await report(task, status: "failed", detail: "search failed")
         }
     }
 
@@ -265,12 +330,21 @@ final class TaskRunner {
         return present == wantPresent
     }
 
-    private func report(_ task: SyncTask, status: String, detail: String) async {
+    private func report(
+        _ task: SyncTask,
+        status: String,
+        detail: String,
+        data: [[String: Any]]? = nil
+    ) async {
         ledger[task.id] = "executed:\(status)"
         saveLedger()
+        var json: [String: Any] = ["status": status, "detail": detail]
+        if let data {
+            json["data"] = data
+        }
         try? await SyncClient.post(
             path: "v1/app/tasks/\(task.id)/result",
-            json: ["status": status, "detail": detail]
+            json: json
         )
     }
 
