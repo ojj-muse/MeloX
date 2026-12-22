@@ -26,3 +26,8 @@
 - Improved MelismaKit lyrics layout and scrolling. Touch and hold a line to share it (thanks to @kmgcc)
 - MelismaKit is now enabled by default on iOS. Your saved preference is preserved
 
+## macOS
+
+### 简体中文
+
+### English
