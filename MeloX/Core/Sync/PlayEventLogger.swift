@@ -14,7 +14,7 @@ import Foundation
 final class PlayEventLogger {
     static let shared = PlayEventLogger()
 
-    struct Event: Codable {
+    nonisolated struct Event: Codable, Sendable {
         let type: String
         let songID: Int
         let title: String
@@ -68,7 +68,7 @@ final class PlayEventLogger {
         }
     }
 
-    private struct OpenSession: Codable {
+    private nonisolated struct OpenSession: Codable, Sendable {
         let playSessionID: String
         let songID: Int
         let title: String
@@ -375,7 +375,7 @@ final class PlayEventLogger {
         )
     }
 
-    private static func audioRouteText() -> String {
+    private nonisolated static func audioRouteText() -> String {
         #if os(iOS)
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         return outputs.map { $0.portType.rawValue }.joined(separator: ",")
@@ -568,9 +568,16 @@ final class PlayEventLogger {
               let text = String(data: data, encoding: .utf8)
         else { return }
         let decoder = JSONDecoder()
-        queue = text.split(separator: "\n").compactMap { line in
-            try? decoder.decode(Event.self, from: Data(line.utf8))
+        var loaded: [Event] = []
+        for line in text.split(separator: "\n") {
+            if let event = try? decoder.decode(
+                Event.self,
+                from: Data(line.utf8)
+            ) {
+                loaded.append(event)
+            }
         }
+        queue = loaded
         if queue.count > maxQueued {
             queue = Array(queue.suffix(maxQueued))
         }
@@ -590,16 +597,19 @@ final class PlayEventLogger {
 
     private func persistQueue() {
         let encoder = JSONEncoder()
-        let lines = queue.compactMap { event -> String? in
-            guard let data = try? encoder.encode(event) else { return nil }
-            return String(data: data, encoding: .utf8)
+        var lines: [String] = []
+        for event in queue {
+            if let data = try? encoder.encode(event),
+               let line = String(data: data, encoding: .utf8) {
+                lines.append(line)
+            }
         }
         try? lines.joined(separator: "\n")
             .appending(lines.isEmpty ? "" : "\n")
             .write(to: queueFileURL, atomically: true, encoding: .utf8)
     }
 
-    private static func timeText() -> String {
+    private nonisolated static func timeText() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: Date())

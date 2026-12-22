@@ -15,7 +15,7 @@ import UIKit
 /// arbitrary API) is rejected with a receipt and never executed.
 @MainActor
 final class TaskRunner {
-    private struct SyncTask: Decodable {
+    private nonisolated struct SyncTask: Decodable, Sendable {
         let id: String
         let type: String
         let playlistID: Int?
@@ -29,7 +29,7 @@ final class TaskRunner {
         }
     }
 
-    private struct TaskList: Decodable {
+    private nonisolated struct TaskList: Decodable, Sendable {
         let tasks: [SyncTask]
     }
 
@@ -123,9 +123,8 @@ final class TaskRunner {
         case "playlist_add", "playlist_remove":
             await executePlaylistTask(task)
         case "snapshot_request":
-            let kinds = (task.kinds ?? []).filter {
-                SnapshotSyncer.allKinds.contains($0)
-            }
+            let validKinds = Set(SnapshotSyncer.allKinds)
+            let kinds = (task.kinds ?? []).filter { validKinds.contains($0) }
             guard !kinds.isEmpty else {
                 await report(task, status: "rejected", detail: "no valid kinds")
                 return
@@ -171,9 +170,12 @@ final class TaskRunner {
         let playlists = (try? await api.userPlaylists(
             userID: profile.id
         )) ?? []
-        guard let dedicatedPlaylist = playlists.first(
-            where: { $0.id == configured }
-        ) else {
+        var foundPlaylist: Playlist?
+        for playlist in playlists where playlist.id == configured {
+            foundPlaylist = playlist
+            break
+        }
+        guard let dedicatedPlaylist = foundPlaylist else {
             await report(
                 task,
                 status: "rejected",
@@ -242,7 +244,11 @@ final class TaskRunner {
             id: playlistID,
             trackLimit: 0
         ) else { return false }
-        let present = playlist.trackIDs.contains { $0.id == songID }
+        var present = false
+        for reference in playlist.trackIDs where reference.id == songID {
+            present = true
+            break
+        }
         return present == wantPresent
     }
 
@@ -255,7 +261,7 @@ final class TaskRunner {
         )
     }
 
-    private static func timeText() -> String {
+    private nonisolated static func timeText() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: Date())
@@ -296,14 +302,14 @@ final class SyncCoordinator {
 
     func appEnteredBackground() {
         #if os(iOS)
-        var taskID: UIBackgroundTaskIdentifier = .invalid
-        taskID = UIApplication.shared.beginBackgroundTask {
-            UIApplication.shared.endBackgroundTask(taskID)
+        let box = BackgroundTaskBox()
+        box.id = UIApplication.shared.beginBackgroundTask {
+            UIApplication.shared.endBackgroundTask(box.id)
         }
         Task {
             await PlayEventLogger.shared.flush()
             await taskRunner.runIfNeeded()
-            UIApplication.shared.endBackgroundTask(taskID)
+            UIApplication.shared.endBackgroundTask(box.id)
         }
         #else
         Task {
@@ -320,3 +326,11 @@ final class SyncCoordinator {
         }
     }
 }
+
+#if os(iOS)
+/// Holds the background-task identifier so the expiration handler and
+/// the flush task can share it without capturing a mutable var.
+private nonisolated final class BackgroundTaskBox: @unchecked Sendable {
+    var id: UIBackgroundTaskIdentifier = .invalid
+}
+#endif

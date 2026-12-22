@@ -98,7 +98,7 @@ final class SyncSettings {
     }
 }
 
-private enum SyncKeychain {
+private nonisolated enum SyncKeychain {
     private static let service = "moye.MeloX.sync"
     private static let account = "sync-token"
 
@@ -137,7 +137,7 @@ private enum SyncKeychain {
 /// token; never any NetEase credential or header.
 @MainActor
 enum SyncClient {
-    enum SyncError: Error {
+    nonisolated enum SyncError: Error, Sendable {
         case inactive
         case badStatus(Int)
     }

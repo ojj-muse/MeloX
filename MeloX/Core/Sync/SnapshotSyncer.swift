@@ -9,12 +9,12 @@ import Foundation
 /// - 串行错峰 0.5s，单次启动 API 预算上限 4 次。
 @MainActor
 final class SnapshotSyncer {
-    static let allKinds = [
+    nonisolated static let allKinds = [
         "daily", "liked", "recent",
         "ranking_week", "ranking_all", "playlists", "playlist_detail",
     ]
 
-    private static let ttl: [String: TimeInterval] = [
+    private nonisolated static let ttl: [String: TimeInterval] = [
         "daily": 20 * 3_600,
         "recent": 6 * 3_600,
         "ranking_week": 6 * 86_400,
@@ -34,18 +34,22 @@ final class SnapshotSyncer {
 
     func syncIfStale() async {
         guard SyncSettings.shared.isActive, !isSyncing else { return }
-        let due = Self.allKinds.filter { kind in
-            guard let last = lastSync(kind) else { return true }
-            return Date().timeIntervalSince(last) >= (Self.ttl[kind] ?? 21_600)
-        }.sorted { a, b in
-            // 逾期比降序防饿死
-            func ratio(_ kind: String) -> Double {
-                guard let last = lastSync(kind) else { return 1e9 }
-                return Date().timeIntervalSince(last)
+        // 先在 MainActor 上预计算逾期比，排序闭包只读本地字典，
+        // 不在 nonisolated 闭包里调用 MainActor 隔离的 lastSync。
+        let now = Date()
+        var ratios: [String: Double] = [:]
+        for kind in Self.allKinds {
+            if let last = lastSync(kind) {
+                ratios[kind] = now.timeIntervalSince(last)
                     / (Self.ttl[kind] ?? 21_600)
+            } else {
+                ratios[kind] = 1e9
             }
-            return ratio(a) > ratio(b)
         }
+        // ratio >= 1 即已过 TTL；逾期比降序防饿死。
+        let due = Self.allKinds
+            .filter { (ratios[$0] ?? 0) >= 1 }
+            .sorted { (ratios[$0] ?? 0) > (ratios[$1] ?? 0) }
         guard !due.isEmpty else { return }
         await sync(kinds: due, budget: 4)
     }
@@ -67,10 +71,11 @@ final class SnapshotSyncer {
         for kind in ordered where Self.allKinds.contains(kind) {
             guard remaining > 0 else { break }
             do {
-                let (payload, apiCalls) = try await fetch(
+                let (payload, apiCalls, resolvedUserID) = try await fetch(
                     kind: kind,
-                    userID: &userID
+                    cachedUserID: userID
                 )
+                userID = resolvedUserID
                 remaining -= apiCalls
                 guard let payload else {
                     // 指纹未变，跳过上传但刷新 TTL。
@@ -114,78 +119,100 @@ final class SnapshotSyncer {
         )
     }
 
-    /// Returns (payload, apiCallsUsed); payload nil = unchanged, skip upload.
+    /// Returns (payload, apiCallsUsed, resolvedUserID);
+    /// payload nil = unchanged, skip upload.
     private func fetch(
         kind: String,
-        userID: inout Int?
-    ) async throws -> ([String: Any]?, Int) {
+        cachedUserID: Int?
+    ) async throws -> ([String: Any]?, Int, Int?) {
+        var userID = cachedUserID
         switch kind {
         case "daily":
             let songs = try await api.dailySongs()
-            return (["songs": songs.map(Self.songPayload)], 1)
+            return (["songs": songs.map(Self.songPayload)], 1, userID)
         case "recent":
             let songs = try await api.recentSongs(limit: 100)
-            return (["songs": songs.map(Self.songPayload)], 1)
+            return (["songs": songs.map(Self.songPayload)], 1, userID)
         case "liked":
-            let uid = try await resolveUserID(&userID)
+            let uid = try await resolveUserID(cached: userID)
+            userID = uid
             let ids = try await api.likedSongIDs(userID: uid)
-            return (["song_ids": ids], 1)
+            return (["song_ids": ids], 1, userID)
         case "ranking_week":
-            let uid = try await resolveUserID(&userID)
+            let uid = try await resolveUserID(cached: userID)
+            userID = uid
             let records = try await api.userPlayRecords(
                 userID: uid,
                 period: .week
             )
-            return (["records": records.map(Self.recordPayload)], 1)
+            var recordPayloads: [[String: Any]] = []
+            for record in records {
+                recordPayloads.append(Self.recordPayload(record))
+            }
+            return (["records": recordPayloads], 1, userID)
         case "ranking_all":
-            let uid = try await resolveUserID(&userID)
+            let uid = try await resolveUserID(cached: userID)
+            userID = uid
             let records = try await api.userPlayRecords(
                 userID: uid,
                 period: .allTime
             )
-            return (["records": records.map(Self.recordPayload)], 1)
+            var recordPayloads: [[String: Any]] = []
+            for record in records {
+                recordPayloads.append(Self.recordPayload(record))
+            }
+            return (["records": recordPayloads], 1, userID)
         case "playlists":
-            let uid = try await resolveUserID(&userID)
+            let uid = try await resolveUserID(cached: userID)
+            userID = uid
             let playlists = try await api.userPlaylists(userID: uid)
-            let fingerprint = playlists
-                .map { "\($0.id):\($0.trackCount)" }
-                .joined(separator: ",")
+            var fingerprintParts: [String] = []
+            for playlist in playlists {
+                fingerprintParts.append(
+                    "\(playlist.id):\(playlist.trackCount)"
+                )
+            }
+            let fingerprint = fingerprintParts.joined(separator: ",")
             let key = "melox.sync.playlistsFingerprint"
             if defaults.string(forKey: key) == fingerprint,
                lastSync("playlists") != nil {
-                return (nil, 1)
+                return (nil, 1, userID)
             }
             defaults.set(fingerprint, forKey: key)
-            return ([
-                "playlists": playlists.map { playlist in
-                    [
-                        "id": playlist.id,
-                        "name": playlist.name,
-                        "track_count": playlist.trackCount,
-                        "subscribed": playlist.subscribed,
-                    ] as [String: Any]
-                }
-            ], 1)
+            var playlistPayloads: [[String: Any]] = []
+            for playlist in playlists {
+                playlistPayloads.append([
+                    "id": playlist.id,
+                    "name": playlist.name,
+                    "track_count": playlist.trackCount,
+                    "subscribed": playlist.subscribed,
+                ])
+            }
+            return (["playlists": playlistPayloads], 1, userID)
         case "playlist_detail":
             let dedicated = SyncSettings.shared.dedicatedPlaylistID
-            guard dedicated > 0 else { return (nil, 0) }
+            guard dedicated > 0 else { return (nil, 0, userID) }
             let playlist = try await api.playlist(
                 id: dedicated,
                 trackLimit: 500
             )
+            var trackIDs: [Int] = []
+            for reference in playlist.trackIDs {
+                trackIDs.append(reference.id)
+            }
             return ([
                 "playlist_id": dedicated,
                 "name": playlist.name,
                 "track_count": playlist.trackCount,
                 "songs": playlist.tracks.map(Self.songPayload),
-                "track_ids": playlist.trackIDs.map(\.id),
-            ], 1)
+                "track_ids": trackIDs,
+            ], 1, userID)
         default:
-            return (nil, 0)
+            return (nil, 0, userID)
         }
     }
 
-    private func resolveUserID(_ cached: inout Int?) async throws -> Int {
+    private func resolveUserID(cached: Int?) async throws -> Int {
         if let cached { return cached }
         let profile = try await api.accountProfile()
         let bound = SyncSettings.shared.boundUserID
@@ -195,11 +222,10 @@ final class SnapshotSyncer {
             SyncSettings.shared.lastStatus = "账号与绑定不一致，同步已暂停"
             throw SyncClient.SyncError.inactive
         }
-        cached = profile.id
         return profile.id
     }
 
-    private static func songPayload(_ song: Song) -> [String: Any] {
+    private nonisolated static func songPayload(_ song: Song) -> [String: Any] {
         [
             "id": song.id,
             "title": song.name,
@@ -218,7 +244,7 @@ final class SnapshotSyncer {
         return payload
     }
 
-    private static func timeText() -> String {
+    private nonisolated static func timeText() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         return formatter.string(from: Date())
