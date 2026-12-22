@@ -92,20 +92,20 @@ final class PlayEventLogger {
     private var isFlushing = false
     private var nextRetryAt: Date?
     private var retryDelay: TimeInterval = 60
-    private var flushLoop: Task<Void, Never>?
     private var checkpointLoop: Task<Void, Never>?
 
     // Current session accumulation.
     private var sessionID = UUID().uuidString
     private var currentSong: Song?
     private var currentSourceID: Int?
-    private var playingSince: Date?
+    private var playingSinceUptime: TimeInterval?
     private var segmentStartPosition: TimeInterval = 0
     private var accumulatedListened: TimeInterval = 0
     private var intervals: [(Double, Double)] = []
     private var seekForwardTotal: Double = 0
     private var seekBackwardTotal: Double = 0
     private var lastVolume: Double = 1
+    private var playableDurationS: Double = 0
     private var lastIsOffline = false
     private var sessionStartedAt = Date()
 
@@ -142,8 +142,10 @@ final class PlayEventLogger {
         sourceID: Int?,
         position: TimeInterval,
         volume: Double = 1,
-        isOffline: Bool = false
+        isOffline: Bool = false,
+        playableDurationS: Double = 0
     ) {
+        self.playableDurationS = playableDurationS
         sessionID = UUID().uuidString
         currentSong = song
         currentSourceID = sourceID
@@ -152,7 +154,7 @@ final class PlayEventLogger {
         seekForwardTotal = 0
         seekBackwardTotal = 0
         segmentStartPosition = position
-        playingSince = Date()
+        playingSinceUptime = ProcessInfo.processInfo.systemUptime
         sessionStartedAt = Date()
         lastVolume = volume
         lastIsOffline = isOffline
@@ -173,7 +175,7 @@ final class PlayEventLogger {
             return
         }
         segmentStartPosition = position
-        playingSince = Date()
+        playingSinceUptime = ProcessInfo.processInfo.systemUptime
         append(makeEvent(type: "resume", song: song, position: position))
         startCheckpointLoop()
     }
@@ -189,10 +191,10 @@ final class PlayEventLogger {
         } else {
             seekBackwardTotal += from - to
         }
-        if playingSince != nil {
+        if playingSinceUptime != nil {
             settleSegment(endPosition: from)
             segmentStartPosition = to
-            playingSince = Date()
+            playingSinceUptime = ProcessInfo.processInfo.systemUptime
         } else {
             segmentStartPosition = to
         }
@@ -215,8 +217,12 @@ final class PlayEventLogger {
         sourceID: Int?,
         position: TimeInterval,
         volume: Double = 1,
-        isOffline: Bool = false
+        isOffline: Bool = false,
+        playableDurationS: Double = 0
     ) {
+        if playableDurationS > 0 {
+            self.playableDurationS = playableDurationS
+        }
         lastVolume = volume
         lastIsOffline = isOffline
         settleSegment(endPosition: position)
@@ -245,11 +251,14 @@ final class PlayEventLogger {
     }
 
     func recordLike(song: Song, liked: Bool, position: TimeInterval) {
+        let filledPosition = currentSong?.id == song.id
+            ? currentPositionEstimate()
+            : position
         append(
             makeEvent(
                 type: liked ? "like" : "unlike",
                 song: song,
-                position: position,
+                position: filledPosition,
                 liked: liked
             )
         )
@@ -258,34 +267,43 @@ final class PlayEventLogger {
     // MARK: - Accumulation
 
     private func settleSegment(endPosition: TimeInterval) {
-        guard let since = playingSince else { return }
-        let elapsed = max(0, Date().timeIntervalSince(since))
+        guard let since = playingSinceUptime else { return }
+        let elapsed = min(
+            3_600,
+            max(0, ProcessInfo.processInfo.systemUptime - since)
+        )
         accumulatedListened += elapsed
         let start = segmentStartPosition
         let end = max(start, min(endPosition, start + elapsed + 1))
         if end > start {
             intervals.append((start, end))
         }
-        playingSince = nil
+        playingSinceUptime = nil
     }
 
     private func currentListened() -> TimeInterval {
         var total = accumulatedListened
-        if let since = playingSince {
-            total += max(0, Date().timeIntervalSince(since))
+        if let since = playingSinceUptime {
+            total += min(
+                3_600,
+                max(0, ProcessInfo.processInfo.systemUptime - since)
+            )
         }
         return total
     }
 
     private func currentPositionEstimate() -> TimeInterval {
-        guard let since = playingSince else { return segmentStartPosition }
-        return segmentStartPosition + max(0, Date().timeIntervalSince(since))
+        guard let since = playingSinceUptime else {
+            return segmentStartPosition
+        }
+        return segmentStartPosition
+            + min(3_600, max(0, ProcessInfo.processInfo.systemUptime - since))
     }
 
     private func coverageRatio(duration: Double) -> Double {
         guard duration > 0 else { return 0 }
         var all = intervals
-        if playingSince != nil {
+        if playingSinceUptime != nil {
             let end = currentPositionEstimate()
             if end > segmentStartPosition {
                 all.append((segmentStartPosition, end))
@@ -342,8 +360,10 @@ final class PlayEventLogger {
             seekForwardSec: seekForwardTotal,
             seekBackwardSec: seekBackwardTotal,
             uniqueCoverageRatio: coverageRatio(duration: duration),
-            // fee 1=VIP / 4=付费专辑：无会员时为试听的启发式标记
-            isTrialPreview: song.fee == 1 || song.fee == 4,
+            // 试听判定看实际流时长，不用 fee 猜（VIP 全曲 fee 也是 1）
+            isTrialPreview: playableDurationS > 0
+                && playableDurationS <= 65
+                && duration >= 90,
             contextType: contextType,
             contextID: currentSourceID,
             outputVolumeAvg: lastVolume,
@@ -370,19 +390,14 @@ final class PlayEventLogger {
         checkpointLoop?.cancel()
         checkpointLoop = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                guard let self, let song = self.currentSong,
-                      self.playingSince != nil
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                guard let self, self.currentSong != nil,
+                      self.playingSinceUptime != nil
                 else { continue }
-                let position = self.currentPositionEstimate()
-                self.append(
-                    self.makeEvent(
-                        type: "checkpoint",
-                        song: song,
-                        position: position
-                    )
+                // checkpoint 只落本地 open-session，不入上传队列（省电/降噪）
+                self.persistOpenSession(
+                    position: self.currentPositionEstimate()
                 )
-                self.persistOpenSession(position: position)
             }
         }
     }
@@ -404,7 +419,9 @@ final class PlayEventLogger {
             coverageRatio: coverageRatio(
                 duration: Double(song.durationMS) / 1_000
             ),
-            isTrialPreview: song.fee == 1 || song.fee == 4,
+            isTrialPreview: playableDurationS > 0
+                && playableDurationS <= 65
+                && Double(song.durationMS) / 1_000 >= 90,
             isOffline: lastIsOffline,
             outputVolumeAvg: lastVolume
         )
@@ -468,7 +485,6 @@ final class PlayEventLogger {
         } else {
             appendToFile(event)
         }
-        startFlushLoopIfNeeded()
         if queue.count >= batchSize {
             Task { await flush() }
         }
@@ -500,6 +516,32 @@ final class PlayEventLogger {
             if !queue.isEmpty {
                 Task { await flush() }
             }
+        } catch SyncClient.SyncError.badStatus(let code)
+            where code == 401 || code == 403 {
+            // 鉴权失败：暂停上传不丢队列，等用户重填令牌
+            nextRetryAt = Date().addingTimeInterval(3_600)
+            SyncSettings.shared.lastStatus =
+                "同步令牌失效，请在设置页重填 · \(Self.timeText())"
+        } catch SyncClient.SyncError.badStatus(let code)
+            where code == 400 || code == 413 || code == 422 {
+            // 毒药事件：拆半定位，单条进死信文件防队头阻塞
+            if batch.count == 1 {
+                writeDeadLetter(batch[0])
+                queue.removeFirst(1)
+                persistQueue()
+            } else {
+                let half = Array(batch.prefix(batch.count / 2))
+                queue = half + Array(queue.dropFirst(batch.count))
+                // 下一轮只发前半批定位
+                nextRetryAt = nil
+                Task { await flush() }
+                return
+            }
+            SyncSettings.shared.lastStatus =
+                "已隔离异常事件 · \(Self.timeText())"
+            if !queue.isEmpty {
+                Task { await flush() }
+            }
         } catch {
             nextRetryAt = Date().addingTimeInterval(retryDelay)
             retryDelay = min(retryDelay * 5, 1_800)
@@ -508,15 +550,18 @@ final class PlayEventLogger {
         }
     }
 
-    private func startFlushLoopIfNeeded() {
-        guard flushLoop == nil else { return }
-        flushLoop = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
-                await self?.flush()
-            }
+    private func writeDeadLetter(_ event: Event) {
+        guard let data = try? JSONEncoder().encode(event) else { return }
+        let url = syncDir.appendingPathComponent("dead-letter.jsonl")
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data + Data("\n".utf8))
+        } else {
+            try? (data + Data("\n".utf8)).write(to: url)
         }
     }
+
 
     private func loadQueue() {
         guard let data = try? Data(contentsOf: queueFileURL),

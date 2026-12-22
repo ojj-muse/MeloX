@@ -22,6 +22,7 @@ final class SyncSettings {
         static let installID = "melox.sync.installID"
         static let lastSnapshotAt = "melox.sync.lastSnapshotAt"
         static let lastStatus = "melox.sync.lastStatus"
+        static let boundUserID = "melox.sync.boundUserID"
     }
 
     private let defaults: UserDefaults
@@ -44,6 +45,11 @@ final class SyncSettings {
         didSet { defaults.set(lastStatus, forKey: Keys.lastStatus) }
     }
 
+    /// 网易云账号绑定：首次同步锁定，之后不一致暂停同步防串号。
+    var boundUserID: Int {
+        didSet { defaults.set(boundUserID, forKey: Keys.boundUserID) }
+    }
+
     private(set) var installID: String
 
     var lastSnapshotAt: Date? {
@@ -62,6 +68,7 @@ final class SyncSettings {
         endpoint = defaults.string(forKey: Keys.endpoint) ?? ""
         dedicatedPlaylistID = defaults.integer(forKey: Keys.dedicatedPlaylistID)
         lastStatus = defaults.string(forKey: Keys.lastStatus) ?? ""
+        boundUserID = defaults.integer(forKey: Keys.boundUserID)
         if let existing = defaults.string(forKey: Keys.installID), !existing.isEmpty {
             installID = existing
         } else {

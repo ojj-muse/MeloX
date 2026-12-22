@@ -2109,7 +2109,8 @@ final class PlayerStore {
             sourceID: historySourceID,
             position: estimatedProgress(),
             volume: volume,
-            isOffline: isUsingDownloadedSource
+            isOffline: isUsingDownloadedSource,
+            playableDurationS: duration
         )
         historyRecorder.recordPlaybackDuration(
             song: currentSong,

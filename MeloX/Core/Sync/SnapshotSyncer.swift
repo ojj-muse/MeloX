@@ -37,6 +37,14 @@ final class SnapshotSyncer {
         let due = Self.allKinds.filter { kind in
             guard let last = lastSync(kind) else { return true }
             return Date().timeIntervalSince(last) >= (Self.ttl[kind] ?? 21_600)
+        }.sorted { a, b in
+            // 逾期比降序防饿死
+            func ratio(_ kind: String) -> Double {
+                guard let last = lastSync(kind) else { return 1e9 }
+                return Date().timeIntervalSince(last)
+                    / (Self.ttl[kind] ?? 21_600)
+            }
+            return ratio(a) > ratio(b)
         }
         guard !due.isEmpty else { return }
         await sync(kinds: due, budget: 4)
@@ -180,6 +188,13 @@ final class SnapshotSyncer {
     private func resolveUserID(_ cached: inout Int?) async throws -> Int {
         if let cached { return cached }
         let profile = try await api.accountProfile()
+        let bound = SyncSettings.shared.boundUserID
+        if bound == 0 {
+            SyncSettings.shared.boundUserID = profile.id
+        } else if bound != profile.id {
+            SyncSettings.shared.lastStatus = "账号与绑定不一致，同步已暂停"
+            throw SyncClient.SyncError.inactive
+        }
         cached = profile.id
         return profile.id
     }

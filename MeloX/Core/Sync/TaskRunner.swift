@@ -37,10 +37,43 @@ final class TaskRunner {
     private let snapshotSyncer: SnapshotSyncer
     private var isRunning = false
     private var lastRunAt: Date?
+    // 本地任务账本防 ABA 复活：executed 的任务绝不重调网易云写接口，
+    // 只补发回执。保留 7 天 >= 服务端 TTL 72h。
+    private var ledger: [String: String] = [:]
+
+    private var ledgerURL: URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        )[0]
+        let dir = base.appendingPathComponent("MeloXSync", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true
+        )
+        return dir.appendingPathComponent("task-ledger.json")
+    }
+
+    private func loadLedger() {
+        guard let data = try? Data(contentsOf: ledgerURL),
+              let decoded = try? JSONDecoder().decode(
+                  [String: String].self,
+                  from: data
+              )
+        else { return }
+        ledger = decoded
+    }
+
+    private func saveLedger() {
+        if let data = try? JSONEncoder().encode(ledger) {
+            try? data.write(to: ledgerURL, options: .atomic)
+        }
+    }
 
     init(api: NeteaseAPI, snapshotSyncer: SnapshotSyncer) {
         self.api = api
         self.snapshotSyncer = snapshotSyncer
+        loadLedger()
     }
 
     func runIfNeeded(force: Bool = false) async {
@@ -64,6 +97,19 @@ final class TaskRunner {
         }
 
         for task in tasks {
+            if let state = ledger[task.id], state.hasPrefix("executed:") {
+                let status = String(state.dropFirst("executed:".count))
+                await report(
+                    task,
+                    status: status,
+                    detail: "ledger replay, not re-executed"
+                )
+                ledger[task.id] = "acked"
+                saveLedger()
+                continue
+            }
+            ledger[task.id] = "claimed"
+            saveLedger()
             await execute(task)
         }
         if !tasks.isEmpty {
@@ -102,6 +148,47 @@ final class TaskRunner {
                 task,
                 status: "rejected",
                 detail: "playlist_id does not match local configuration"
+            )
+            return
+        }
+        // 账号绑定 + 专用歌单归属校验：防串号、防误配红心歌单
+        guard let profile = try? await api.accountProfile() else {
+            await report(task, status: "failed", detail: "no account")
+            return
+        }
+        let bound = SyncSettings.shared.boundUserID
+        if bound == 0 {
+            SyncSettings.shared.boundUserID = profile.id
+        } else if bound != profile.id {
+            await report(
+                task,
+                status: "rejected",
+                detail: "account mismatch with bound user"
+            )
+            SyncSettings.shared.lastStatus = "账号与绑定不一致，同步已暂停"
+            return
+        }
+        let playlists = (try? await api.userPlaylists(
+            userID: profile.id
+        )) ?? []
+        guard let dedicatedPlaylist = playlists.first(
+            where: { $0.id == configured }
+        ) else {
+            await report(
+                task,
+                status: "rejected",
+                detail: "DEDICATED_PLAYLIST_MISSING"
+            )
+            return
+        }
+        guard dedicatedPlaylist.creator?.userID == profile.id,
+              !dedicatedPlaylist.subscribed,
+              dedicatedPlaylist.name != "我喜欢的音乐"
+        else {
+            await report(
+                task,
+                status: "rejected",
+                detail: "dedicated playlist not owned or is liked playlist"
             )
             return
         }
@@ -160,6 +247,8 @@ final class TaskRunner {
     }
 
     private func report(_ task: SyncTask, status: String, detail: String) async {
+        ledger[task.id] = "executed:\(status)"
+        saveLedger()
         try? await SyncClient.post(
             path: "v1/app/tasks/\(task.id)/result",
             json: ["status": status, "detail": detail]
