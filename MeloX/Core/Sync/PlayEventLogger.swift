@@ -120,7 +120,18 @@ final class PlayEventLogger {
     private var lastIsOffline = false
     private var sessionStartedAt = Date()
 
-    private var syncDir: URL {
+    /// 同步目录只建一次并缓存：旧实现是计算属性，每次访问都做
+    /// createDirectory + setAttributes 两次文件系统调用，且在主线程。
+    private let syncDir: URL
+
+    /// 所有队列/open-session 文件 I/O 走这条串行队列，移出主线程
+    /// 且保序（append 与全量 persist 的先后关系不变）。
+    private let ioQueue = DispatchQueue(
+        label: "melox.sync.play-event-io",
+        qos: .utility
+    )
+
+    private nonisolated static func makeSyncDir() -> URL {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -151,6 +162,7 @@ final class PlayEventLogger {
     }
 
     private init() {
+        syncDir = Self.makeSyncDir()
         loadQueue()
         settleInterruptedSessionIfNeeded()
     }
@@ -275,7 +287,10 @@ final class PlayEventLogger {
         stallTotal = 0
         lastSampleUptime = nil
         intervals = []
-        try? FileManager.default.removeItem(at: openSessionURL)
+        let openURL = openSessionURL
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: openURL)
+        }
         checkpointLoop?.cancel()
         checkpointLoop = nil
         Task { await flush() }
@@ -301,53 +316,91 @@ final class PlayEventLogger {
     /// listened_s 只按 playhead 步进累加并钳位，停滞计 stall，
     /// seek/切歌造成的跳变不计。单调时钟算步进间隔。
     func recordProgressSample(songID: Int, position: TimeInterval, rate: Double = 1) {
-        guard playingSinceUptime != nil, currentSong?.id == songID,
+        // 同步关闭时采样直接 return，A/B 关开关能真正排除采样开销。
+        guard SyncSettings.shared.isEnabled,
+              playingSinceUptime != nil, currentSong?.id == songID,
               position.isFinite, position >= 0
         else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        guard let lastUptime = lastSampleUptime else {
+            lastSamplePosition = position
+            lastSampleUptime = now
+            return
+        }
+        let dt = now - lastUptime
+        // 1Hz 入账：引擎 100ms 样本只在满约 1 秒窗口时结算一次，
+        // 锚点不随每个样本更新。旧口径逐样本算 stall += dt - counted，
+        // 样本实际间隔约 105ms 而推进约 100ms，每秒虚增约 0.05 秒
+        // stall（实测 4.9% 系统性伪影），窗口判定消除该伪影。
+        guard dt >= 0.9 else { return }
         defer {
             lastSamplePosition = position
             lastSampleUptime = now
         }
-        guard let lastUptime = lastSampleUptime else { return }
-        let dt = min(60, max(0, now - lastUptime))
+        // 样本长时间中断（后台挂起/关同步后重开）：只重锚，不入账，
+        // 避免把中断时长算成 listened 或 stall。
+        guard dt <= 5 else { return }
         let dPos = position - lastSamplePosition
-        if dPos <= 0 {
-            // playhead 没动：缓冲/卡顿停滞（回退多为 seek 残影，不计）
-            if dPos == 0 { stallTotal += dt }
+        let effectiveRate = max(rate, 0.1)
+        if dPos < 0 {
+            // 回退多为 seek 残影，不计 listened 也不计 stall。
             return
         }
-        // 步进钳位：最多 dt*rate + 1s 容差，超出视为跳变只计容差内。
-        let counted = min(dPos, dt * max(rate, 0) + 1)
-        accumulatedListened += counted
-        intervals.append(
-            (lastSamplePosition, lastSamplePosition + counted)
-        )
-        if dt > counted {
-            stallTotal += dt - counted
+        // 步进钳位：最多 dt*rate + 0.35s 容差，超出视为跳变。
+        let counted = min(dPos, dt * effectiveRate + 0.35)
+        if counted > 0 {
+            accumulatedListened += counted
+            appendInterval(
+                lastSamplePosition,
+                lastSamplePosition + counted
+            )
+        }
+        // 窗口内推进明显落后于墙钟才计 stall，并扣除 0.15s 调度
+        // 容差：正常播放 dPos≈dt-0.05 不产生 stall；真停滞
+        // （推进 <0.2s/窗口）计约 dt；部分停滞按差额计。
+        let lag = dt - dPos / effectiveRate
+        if lag > 0.15 {
+            stallTotal += lag - 0.15
+        }
+    }
+
+    /// 区间增量合并：连续播放的相邻区间直接延长尾区间，
+    /// 不再每样本 append 一条（4 分钟歌旧实现约 2400 条）。
+    private func appendInterval(_ start: Double, _ end: Double) {
+        guard end > start else { return }
+        if let last = intervals.last,
+           start >= last.0, start <= last.1 + 0.001 {
+            if end > last.1 {
+                intervals[intervals.count - 1].1 = end
+            }
+        } else {
+            intervals.append((start, end))
         }
     }
 
     private func settleSegment(endPosition: TimeInterval) {
         guard playingSinceUptime != nil else { return }
-        // 结算尾段同样按 playhead 步进钳位，不按墙钟虚增。
+        // 结算尾段同样按 playhead 步进钳位，不按墙钟虚增；
+        // stall 沿用窗口口径的 0.15s 调度容差，避免尾段伪影。
         let now = ProcessInfo.processInfo.systemUptime
         let dt = min(
             3_600,
             max(0, now - (lastSampleUptime ?? now))
         )
         let dPos = endPosition - lastSamplePosition
-        if dPos > 0 {
-            let counted = min(dPos, dt + 1)
-            accumulatedListened += counted
-            intervals.append(
-                (lastSamplePosition, lastSamplePosition + counted)
-            )
-            if dt > counted {
-                stallTotal += dt - counted
+        if dt <= 5, dPos >= 0 {
+            let counted = min(dPos, dt + 0.35)
+            if counted > 0 {
+                accumulatedListened += counted
+                appendInterval(
+                    lastSamplePosition,
+                    lastSamplePosition + counted
+                )
             }
-        } else if dPos == 0 {
-            stallTotal += dt
+            let lag = dt - dPos
+            if lag > 0.15 {
+                stallTotal += lag - 0.15
+            }
         }
         lastSamplePosition = endPosition
         lastSampleUptime = nil
@@ -447,7 +500,8 @@ final class PlayEventLogger {
         checkpointLoop = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 45_000_000_000)
-                guard let self, self.currentSong != nil,
+                guard let self, SyncSettings.shared.isEnabled,
+                      self.currentSong != nil,
                       self.playingSinceUptime != nil
                 else { continue }
                 // checkpoint 只落本地 open-session，不入上传队列（省电/降噪）
@@ -459,7 +513,8 @@ final class PlayEventLogger {
     }
 
     private func persistOpenSession(position: TimeInterval) {
-        guard let song = currentSong else { return }
+        guard SyncSettings.shared.isEnabled,
+              let song = currentSong else { return }
         let open = OpenSession(
             playSessionID: sessionID,
             songID: song.id,
@@ -482,14 +537,17 @@ final class PlayEventLogger {
             outputVolumeAvg: lastVolume,
             stallS: stallTotal
         )
-        if let data = try? JSONEncoder().encode(open) {
-            try? data.write(
-                to: openSessionURL,
-                options: [
-                    .atomic,
-                    .completeFileProtectionUntilFirstUserAuthentication,
-                ]
-            )
+        let url = openSessionURL
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(open) {
+                try? data.write(
+                    to: url,
+                    options: [
+                        .atomic,
+                        .completeFileProtectionUntilFirstUserAuthentication,
+                    ]
+                )
+            }
         }
     }
 
@@ -618,8 +676,15 @@ final class PlayEventLogger {
     }
 
     private func writeDeadLetter(_ event: Event) {
-        guard let data = try? JSONEncoder().encode(event) else { return }
         let url = syncDir.appendingPathComponent("dead-letter.jsonl")
+        ioQueue.async {
+            guard let data = try? JSONEncoder().encode(event)
+            else { return }
+            Self.appendLine(data, to: url)
+        }
+    }
+
+    private nonisolated static func appendLine(_ data: Data, to url: URL) {
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -664,40 +729,38 @@ final class PlayEventLogger {
     }
 
     private func appendToFile(_ event: Event) {
-        guard let data = try? JSONEncoder().encode(event) else { return }
         let url = queueFileURL
-        if let handle = try? FileHandle(forWritingTo: url) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data + Data("\n".utf8))
-        } else {
-            try? (data + Data("\n".utf8)).write(
-                to: url,
-                options: [
-                    .completeFileProtectionUntilFirstUserAuthentication
-                ]
-            )
+        ioQueue.async {
+            guard let data = try? JSONEncoder().encode(event)
+            else { return }
+            Self.appendLine(data, to: url)
         }
     }
 
     private func persistQueue() {
-        let encoder = JSONEncoder()
-        var lines: [String] = []
-        for event in queue {
-            if let data = try? encoder.encode(event),
-               let line = String(data: data, encoding: .utf8) {
-                lines.append(line)
+        // 快照在主线程取（数组值拷贝），编码+写盘在 ioQueue；
+        // 与 appendToFile 同队列保序，最终文件状态与旧实现一致。
+        let snapshot = queue
+        let url = queueFileURL
+        ioQueue.async {
+            let encoder = JSONEncoder()
+            var lines: [String] = []
+            for event in snapshot {
+                if let data = try? encoder.encode(event),
+                   let line = String(data: data, encoding: .utf8) {
+                    lines.append(line)
+                }
             }
+            let text = lines.joined(separator: "\n")
+                .appending(lines.isEmpty ? "" : "\n")
+            try? Data(text.utf8).write(
+                to: url,
+                options: [
+                    .atomic,
+                    .completeFileProtectionUntilFirstUserAuthentication,
+                ]
+            )
         }
-        let text = lines.joined(separator: "\n")
-            .appending(lines.isEmpty ? "" : "\n")
-        try? Data(text.utf8).write(
-            to: queueFileURL,
-            options: [
-                .atomic,
-                .completeFileProtectionUntilFirstUserAuthentication,
-            ]
-        )
     }
 
     private nonisolated static func timeText() -> String {
